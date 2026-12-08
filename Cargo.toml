@@ -12,4 +12,5 @@ categories = ["science", "mathematics"]
 [dependencies]
 num-complex = "0.4"
 faer = "0.24"
-rayon = "1"
+# The workers a caller lends, and how wide a section runs on them.
+rspool = { git = "https://github.com/milanofthe/rspool", rev = "55a412a" }

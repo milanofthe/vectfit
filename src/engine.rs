@@ -11,7 +11,7 @@
 
 use faer::linalg::solvers::SolveLstsq;
 use faer::Mat;
-use rayon::prelude::*;
+use rspool::{Here, Work};
 
 use super::model::VfModel;
 use super::C;
@@ -78,6 +78,13 @@ fn fill_x_into(
 /// The magnitude floor of a relative weight, as a share of the entry's median magnitude
 /// ([`weights`]). Source: not measured; set with the relative weighting, low enough that the
 /// off-resonance band of an entry keeps its own relative accuracy.
+/// What a flop of a per-entry least-squares factorization costs (ns), counted
+/// as `4 n c^2` for `2 n` rows and `c` columns: the estimate that decides how
+/// wide the entries run on the lent workers. Measured on one thread of a Ryzen
+/// 9 5950X with the 14-port case of `fit_multiport_timing` (300 samples, 196
+/// entries): 0.16 ns for the QR of the pole relocation over 9.9e9 flops, and
+/// 0.21 ns for the pivoted QR and solve of the residues over 3.2e9.
+const QR_NS_PER_FLOP: f64 = 0.2;
 const REL_FLOOR_MEDIAN: f64 = 0.05;
 
 /// The magnitude floor of a relative weight, as a share of the entry's peak magnitude
@@ -287,12 +294,12 @@ impl<'a> Vf<'a> {
         let mut rr = Mat::<f64>::zeros(nf * rblk + 1, nu);
         let wt = &self.wt;
         // The per-entry QRs are independent (disjoint R22 blocks) and dominate the
-        // fit cost on multiport responses (nf = p^2 entries): run them in the
-        // ambient rayon pool. Assembly stays in entry order, so the stacked sigma
-        // system (and the whole fit) is bit-identical to the serial path.
-        let r22: Vec<Vec<f64>> = (0..nf)
-            .into_par_iter()
-            .map(|e| {
+        // fit cost on multiport responses (nf = p^2 entries): run them on the
+        // workers the caller lends. Assembly stays in entry order, so the stacked
+        // sigma system (and the whole fit) is bit-identical to the serial path.
+        let qrs = Work::ns((nf * 4 * n * ncol * ncol) as f64 * QR_NS_PER_FLOP);
+        let r22: Vec<Vec<f64>> = rspool::map::<Here, _>(nf, qrs, |e| {
+            {
                 let ae = Mat::<f64>::from_fn(2 * n, ncol, |r, c| {
                     let imag = r >= n;
                     let k = if imag { r - n } else { r };
@@ -321,8 +328,8 @@ impl<'a> Vf<'a> {
                     }
                 }
                 blk
-            })
-            .collect();
+            }
+        });
         for (e, blk) in r22.iter().enumerate() {
             for i in 0..rblk {
                 for j in 0..nu {
@@ -473,13 +480,11 @@ impl<'a> Vf<'a> {
             // 1/|data[k][e]|), so factor per entry, independent solves, parallel over
             // the entries (nf = p^2 on a multiport), collected in entry order
             // (bit-identical to serial).
-            (0..self.nf)
-                .into_par_iter()
-                .map(|e| {
-                    let x = basis(e).col_piv_qr().solve_lstsq(&rhs(e, 1));
-                    (0..nrf).map(|i| x[(i, 0)]).collect()
-                })
-                .collect()
+            let solves = Work::ns((self.nf * 4 * n * nrf * nrf) as f64 * QR_NS_PER_FLOP);
+            rspool::map::<Here, _>(self.nf, solves, |e| {
+                let x = basis(e).col_piv_qr().solve_lstsq(&rhs(e, 1));
+                (0..nrf).map(|i| x[(i, 0)]).collect()
+            })
         };
         self.rr = Vec::with_capacity(self.nf);
         self.rc = Vec::with_capacity(self.nf);
@@ -1157,11 +1162,8 @@ mod par_tests {
     fn fit_is_bit_identical_across_thread_counts() {
         let (s, data) = synth(120, 16, 6);
         let run = |threads: usize| {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-            pool.install(|| fit_auto(&s, &data, 1e-8, 16))
+            let workers = std::sync::Arc::new(rspool::Workers::new(threads).unwrap());
+            rspool::install(workers, || fit_auto(&s, &data, 1e-8, 16))
         };
         let (a, b) = (run(1), run(8));
         assert_eq!(a.poles, b.poles);
@@ -1263,12 +1265,9 @@ mod par_tests {
     fn fit_multiport_timing() {
         let (s, data) = synth(300, 196, 10); // 14-port worth of entries
         for threads in [1usize, 8] {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let workers = std::sync::Arc::new(rspool::Workers::new(threads).unwrap());
             let t = std::time::Instant::now();
-            let m = pool.install(|| fit_auto(&s, &data, 1e-6, 24));
+            let m = rspool::install(workers, || fit_auto(&s, &data, 1e-6, 24));
             eprintln!(
                 "threads={threads}: {:?} ({} poles)",
                 t.elapsed(),
