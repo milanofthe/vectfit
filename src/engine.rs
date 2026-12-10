@@ -9,8 +9,8 @@
 //! equations a sample identifies its poles on the real combinations of its entries that span it
 //! (the many-port compression: the least-squares residual of any pole set is the same).
 
-use faer::linalg::solvers::SolveLstsq;
-use faer::Mat;
+use rslab::dense::{least_squares, qr_triangle, svd, Schur};
+use rslab::RslabError;
 use rspool::{Here, Work};
 
 use super::model::VfModel;
@@ -82,8 +82,9 @@ fn fill_x_into(
 /// as `4 n c^2` for `2 n` rows and `c` columns: the estimate that decides how
 /// wide the entries run on the lent workers. Measured on one thread of a Ryzen
 /// 9 5950X with the 14-port case of `fit_multiport_timing` (300 samples, 196
-/// entries): 0.16 ns for the QR of the pole relocation over 9.9e9 flops, and
-/// 0.21 ns for the pivoted QR and solve of the residues over 3.2e9.
+/// entries), with the rows built and the QR and least squares of rslab: 0.18 ns
+/// for the QR of the pole relocation over 9.85e9 flops (1.78 s), and 0.25 ns for
+/// the least squares of the residues over 3.15e9 (0.80 s).
 const QR_NS_PER_FLOP: f64 = 0.2;
 const REL_FLOOR_MEDIAN: f64 = 0.05;
 
@@ -273,6 +274,7 @@ impl<'a> Vf<'a> {
     /// `|d_relax|` comes out below the floor, it is fixed there (its sign kept) and sigma is solved
     /// again without the normalisation row, the `d` column on the right-hand side (Gustavsen).
     fn compute_sigma(&mut self) {
+        let _s = rsprobe::scope!(DEBUG, "sigma");
         let (n, nf) = (self.s.len(), self.nf);
         let (nrf, nrs) = (self.nrf(), self.nrs());
         let nu = nrs + 1; // sigma residues + d_relax (the only shared unknowns)
@@ -291,7 +293,6 @@ impl<'a> Vf<'a> {
             return; // stacked sigma system under-determined (rows < cols): keep current poles
         }
         let (xf, xs, data) = (&self.xf, &self.xs, self.data);
-        let mut rr = Mat::<f64>::zeros(nf * rblk + 1, nu);
         let wt = &self.wt;
         // The per-entry QRs are independent (disjoint R22 blocks) and dominate the
         // fit cost on multiport responses (nf = p^2 entries): run them on the
@@ -299,73 +300,53 @@ impl<'a> Vf<'a> {
         // sigma system (and the whole fit) is bit-identical to the serial path.
         let qrs = Work::ns((nf * 4 * n * ncol * ncol) as f64 * QR_NS_PER_FLOP);
         let r22: Vec<Vec<f64>> = rspool::map::<Here, _>(nf, qrs, |e| {
-            {
-                let ae = Mat::<f64>::from_fn(2 * n, ncol, |r, c| {
-                    let imag = r >= n;
-                    let k = if imag { r - n } else { r };
-                    let v: C = if c < nrf {
-                        xf[k * nrf + c]
-                    } else if c < nrf + nrs {
-                        -xs[k * nrs + (c - nrf)] * data[k][e]
-                    } else {
-                        -data[k][e]
-                    };
-                    // Relative weighting: scale the whole equation (both parts of the
-                    // complex sample) by 1/|data[k][e]| so every entry is identified to
-                    // its own accuracy.
-                    let v = v * wt[k][e];
-                    if imag {
-                        v.im
-                    } else {
-                        v.re
-                    }
-                });
-                let rmat = ae.qr().thin_R().to_owned();
-                let mut blk = vec![0.0f64; rblk * nu];
-                for i in 0..rblk {
-                    for j in 0..nu {
-                        blk[i * nu + j] = rmat[(nrf + i, nrf + j)];
-                    }
+            // Relative weighting: scale the whole equation (both parts of the complex
+            // sample) by 1/|data[k][e]| so every entry is identified to its own accuracy.
+            let ae = real_rows(n, ncol, |k, row| {
+                let (d, w) = (data[k][e], wt[k][e]);
+                for (v, &x) in row.iter_mut().zip(&xf[k * nrf..(k + 1) * nrf]) {
+                    *v = x * w;
                 }
-                blk
-            }
+                for (v, &x) in row[nrf..].iter_mut().zip(&xs[k * nrs..(k + 1) * nrs]) {
+                    *v = -x * d * w;
+                }
+                row[nrf + nrs] = -d * w;
+            });
+            let r = qr_triangle(&ae, 2 * n, ncol).expect("a 2n x ncol matrix");
+            (0..rblk)
+                .flat_map(|i| r[(nrf + i) * ncol + nrf..(nrf + i + 1) * ncol].to_vec())
+                .collect()
         });
-        for (e, blk) in r22.iter().enumerate() {
-            for i in 0..rblk {
-                for j in 0..nu {
-                    rr[(e * rblk + i, j)] = blk[i * nu + j];
-                }
-            }
-        }
+        let mut rr: Vec<f64> = r22.concat();
         // Relaxation row (Re{Sigma_k sigma basis}*c + N*d_relax = N) forbids the trivial sigma==0.
-        for c in 0..nrs {
-            rr[(nf * rblk, c)] = (0..n).map(|k| xs[k * nrs + c].re).sum();
-        }
-        rr[(nf * rblk, nrs)] = n as f64;
-        let rhs = Mat::<f64>::from_fn(nf * rblk + 1, 1, |r, _| {
-            if r == nf * rblk {
-                n as f64
-            } else {
-                0.0
-            }
-        });
-        let mut x = lstsq(&rr, &rhs);
-        let mut d = x[(nrs, 0)];
+        rr.extend((0..nrs).map(|c| (0..n).map(|k| xs[k * nrs + c].re).sum::<f64>()));
+        rr.push(n as f64);
+        let m = nf * rblk;
+        let mut rhs = vec![0.0; m + 1];
+        rhs[m] = n as f64;
+        let Ok(mut x) = least_squares(&rr, m + 1, nu, &rhs, 1) else {
+            return;
+        };
+        let mut d = x[nrs];
         if d.abs() < self.relax_floor && nrs > 0 {
             d = if d < 0.0 {
                 -self.relax_floor
             } else {
                 self.relax_floor
             };
-            let m = nf * rblk;
-            let a = Mat::<f64>::from_fn(m, nrs, |r, c| rr[(r, c)]);
-            let b = Mat::<f64>::from_fn(m, 1, |r, _| -rr[(r, nrs)] * d);
-            x = lstsq(&a, &b);
+            let a: Vec<f64> = (0..m)
+                .flat_map(|r| rr[r * nu..r * nu + nrs].to_vec())
+                .collect();
+            let b: Vec<f64> = (0..m).map(|r| -rr[r * nu + nrs] * d).collect();
+            let Ok(fixed) = least_squares(&a, m, nrs, &b, 1) else {
+                return;
+            };
+            x = fixed;
         }
         let (npr, npc) = (self.pr.len(), self.pc.len());
-        self.sr = (0..npr).map(|i| x[(i, 0)]).collect();
+        self.sr = x[..npr].to_vec();
         self.sc = (0..npc)
-            .map(|i| C::new(x[(npr + i, 0)], x[(npr + npc + i, 0)]))
+            .map(|i| C::new(x[npr + i], x[npr + npc + i]))
             .collect();
         self.d_relax = d;
     }
@@ -373,6 +354,7 @@ impl<'a> Vf<'a> {
     /// New poles = zeros of sigma: eigenvalues of `A - b*r^T/d_relax` (real block form), split into
     /// real and c.c.-pair representatives.
     fn compute_poles(&mut self) {
+        let _s = rsprobe::scope!(DEBUG, "poles");
         let (nr, nc) = (self.pr.len(), self.pc.len());
         let dim = nr + 2 * nc;
         if dim == 0 {
@@ -384,19 +366,19 @@ impl<'a> Vf<'a> {
         if self.sr.len() != nr || self.sc.len() != nc {
             return;
         }
-        let mut a = Mat::<f64>::zeros(dim, dim);
+        let mut a = vec![0.0f64; dim * dim];
         let mut b = vec![0.0f64; dim];
         for i in 0..nr {
-            a[(i, i)] = self.pr[i];
+            a[i * dim + i] = self.pr[i];
             b[i] = 1.0;
         }
         for i in 0..nc {
             let j = nr + 2 * i;
             let (re, im) = (self.pc[i].re, self.pc[i].im);
-            a[(j, j)] = re;
-            a[(j + 1, j + 1)] = re;
-            a[(j, j + 1)] = im;
-            a[(j + 1, j)] = -im;
+            a[j * dim + j] = re;
+            a[(j + 1) * dim + j + 1] = re;
+            a[j * dim + j + 1] = im;
+            a[(j + 1) * dim + j] = -im;
             b[j] = 2.0;
         }
         let mut r = vec![0.0f64; dim];
@@ -407,15 +389,14 @@ impl<'a> Vf<'a> {
         }
         for i in 0..dim {
             for k in 0..dim {
-                a[(i, k)] -= b[i] * r[k] / self.d_relax;
+                a[i * dim + k] -= b[i] * r[k] / self.d_relax;
             }
         }
         // If the companion eigensolve fails (very ill-conditioned sigma), keep the CURRENT poles
         // rather than collapsing the model to const+diff (empty pole set): the next iteration
         // re-relocates from a valid set instead of silently degrading.
-        let eigs = match a.eigenvalues() {
-            Ok(e) if !e.is_empty() => e,
-            _ => return,
+        let Ok(eigs) = eigenvalues(&a, dim) else {
+            return;
         };
         let itol = self.s.iter().map(|z| z.im.abs()).fold(0.0, f64::max) * 1e-9;
         let (mut pr, mut pc) = (Vec::new(), Vec::new());
@@ -444,6 +425,7 @@ impl<'a> Vf<'a> {
     /// of one right-hand side. With relative weights each entry has its own rows, factored per
     /// entry.
     fn compute_residues(&mut self) {
+        let _s = rsprobe::scope!(DEBUG, "residues");
         let (nrf, ncd, n) = (self.nrf(), self.ncd(), self.s.len());
         let (nr, nc) = (self.pr.len(), self.pc.len());
         if 2 * n < nrf {
@@ -453,27 +435,24 @@ impl<'a> Vf<'a> {
         let xf = &self.xf;
         let (data, wt) = (self.data, &self.wt);
         let (fit_const, fit_diff, fit_sqrt) = (self.fit_const, self.fit_diff, self.fit_sqrt);
-        let basis = |e: usize| {
-            Mat::<f64>::from_fn(2 * n, nrf, |r, c| {
-                let imag = r >= n;
-                let k = if imag { r - n } else { r };
-                let v = xf[k * nrf + c];
-                (if imag { v.im } else { v.re }) * wt[k][e]
-            })
-        };
-        let rhs = |e0: usize, ne: usize| {
-            Mat::<f64>::from_fn(2 * n, ne, |r, c| {
-                let imag = r >= n;
-                let k = if imag { r - n } else { r };
-                let d = data[k][e0 + c];
-                (if imag { d.im } else { d.re }) * wt[k][e0 + c]
-            })
+        let solve = |e0: usize, ne: usize| {
+            let basis = real_rows(n, nrf, |k, row| {
+                for (v, &x) in row.iter_mut().zip(&xf[k * nrf..(k + 1) * nrf]) {
+                    *v = x * wt[k][e0];
+                }
+            });
+            let rhs = real_rows(n, ne, |k, row| {
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = data[k][e0 + i] * wt[k][e0 + i];
+                }
+            });
+            least_squares(&basis, 2 * n, nrf, &rhs, ne).unwrap_or_else(|_| vec![f64::NAN; nrf * ne])
         };
         // the solution columns, one per entry, in entry order
         let x: Vec<Vec<f64>> = if self.uniform {
-            let x = basis(0).col_piv_qr().solve_lstsq(&rhs(0, self.nf));
+            let x = solve(0, self.nf);
             (0..self.nf)
-                .map(|e| (0..nrf).map(|i| x[(i, e)]).collect())
+                .map(|e| (0..nrf).map(|i| x[i * self.nf + e]).collect())
                 .collect()
         } else {
             // Relative weighting makes the basis entry-dependent (each row scaled by
@@ -481,10 +460,7 @@ impl<'a> Vf<'a> {
             // the entries (nf = p^2 on a multiport), collected in entry order
             // (bit-identical to serial).
             let solves = Work::ns((self.nf * 4 * n * nrf * nrf) as f64 * QR_NS_PER_FLOP);
-            rspool::map::<Here, _>(self.nf, solves, |e| {
-                let x = basis(e).col_piv_qr().solve_lstsq(&rhs(e, 1));
-                (0..nrf).map(|i| x[(i, 0)]).collect()
-            })
+            rspool::map::<Here, _>(self.nf, solves, |e| solve(e, 1))
         };
         self.rr = Vec::with_capacity(self.nf);
         self.rc = Vec::with_capacity(self.nf);
@@ -524,6 +500,7 @@ impl<'a> Vf<'a> {
     /// ones back into the left half-plane, refit the residues, repeated until `tol` or `max_steps`.
     fn relocate(&mut self, tol: f64, max_steps: usize) {
         for _ in 0..max_steps {
+            rsprobe::add!(DEBUG, "relocations", 1);
             self.compute_sigma();
             self.compute_poles();
             self.enforce_stability();
@@ -680,27 +657,22 @@ impl<'a> Vf<'a> {
     }
 }
 
-/// The least-squares solution of `a x = b` by the column-pivoted QR; where `a` is rank deficient
-/// to the last bit (a sigma system of more poles than samples that are a rational function of fewer:
-/// its R has exact zero rows, and the QR solve divides by them), the minimum-norm one by the
-/// SVD, singular values below round-off left out.
-fn lstsq(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
-    let x = a.col_piv_qr().solve_lstsq(b);
-    if (0..x.nrows()).all(|i| (0..x.ncols()).all(|j| x[(i, j)].is_finite())) {
-        return x;
+fn real_rows(n: usize, width: usize, mut row: impl FnMut(usize, &mut [C])) -> Vec<f64> {
+    let mut out = vec![0.0; 2 * n * width];
+    let mut z = vec![C::new(0.0, 0.0); width];
+    for k in 0..n {
+        row(k, &mut z);
+        for (c, v) in z.iter().enumerate() {
+            out[k * width + c] = v.re;
+            out[(n + k) * width + c] = v.im;
+        }
     }
-    let Ok(svd) = a.thin_svd() else {
-        return x;
-    };
-    let (u, v) = (svd.U(), svd.V());
-    let sv: Vec<f64> = svd.S().column_vector().iter().copied().collect();
-    let cut = sv.first().copied().unwrap_or(0.0) * f64::EPSILON * a.nrows().max(a.ncols()) as f64;
-    Mat::from_fn(a.ncols(), b.ncols(), |i, j| {
-        (0..sv.len())
-            .filter(|&k| sv[k] > cut)
-            .map(|k| v[(i, k)] * (0..a.nrows()).map(|r| u[(r, k)] * b[(r, j)]).sum::<f64>() / sv[k])
-            .sum()
-    })
+    out
+}
+
+pub(crate) fn eigenvalues(a: &[f64], d: usize) -> Result<Vec<C>, RslabError> {
+    let a: Vec<C> = a.iter().map(|&v| C::new(v, 0.0)).collect();
+    Ok(Schur::new(&a, d)?.eigenvalues())
 }
 
 /// The damping of a starting pole as a share of its frequency: `-a + jb` with `a = b * this`
@@ -736,29 +708,34 @@ const COMPRESS_DROP: f64 = 1e-13;
 /// residual is `(I - P)*[Re; Im]`, and `[Re; Im] = (U Sigma) V^T` with orthonormal `V^T`. At most
 /// `2*samples` columns, however many entries.
 fn compress(data: &[Vec<C>]) -> Vec<Vec<C>> {
+    let _s = rsprobe::scope!(DEBUG, "compress");
     let (ns, nf) = (data.len(), data[0].len());
-    let a = Mat::<f64>::from_fn(2 * ns, nf, |r, e| {
-        if r < ns {
-            data[r][e].re
-        } else {
-            data[r - ns][e].im
-        }
-    });
-    let Ok(svd) = a.thin_svd() else {
+    let a: Vec<f64> = (0..2 * ns)
+        .flat_map(|r| (0..nf).map(move |e| (r, e)))
+        .map(|(r, e)| {
+            if r < ns {
+                data[r][e].re
+            } else {
+                data[r - ns][e].im
+            }
+        })
+        .collect();
+    let Ok(svd) = svd(&a, 2 * ns, nf) else {
         return data.to_vec();
     };
-    let sv: Vec<f64> = svd.S().column_vector().iter().copied().collect();
+    let sv = svd.s;
     let top = sv.first().copied().unwrap_or(0.0);
     let q = sv
         .iter()
         .filter(|&&x| x > COMPRESS_DROP * top)
         .count()
         .max(1);
-    let u = svd.U();
+    let r = sv.len();
+    let u = |i: usize, j: usize| svd.u[i * r + j];
     (0..ns)
         .map(|k| {
             (0..q)
-                .map(|j| C::new(u[(k, j)] * sv[j], u[(ns + k, j)] * sv[j]))
+                .map(|j| C::new(u(k, j) * sv[j], u(ns + k, j) * sv[j]))
                 .collect()
         })
         .collect()
@@ -811,7 +788,6 @@ fn split_poles(poles: &[C]) -> (Vec<C>, Vec<f64>) {
 /// model). `None` where the samples do not determine them: two equations a sample, fewer than
 /// the poles, the constant and the optional terms.
 pub fn fit_residues(s: &[C], data: &[Vec<C>], poles: &[C], opts: &Options) -> Option<VfModel> {
-    super::pin_faer_sequential();
     let (delays, shifted) = without_delays(s, data, opts);
     let data = shifted.as_deref().unwrap_or(data);
     let (pc, pr) = split_poles(poles);
@@ -840,7 +816,6 @@ pub fn fit(
     tol: f64,
     max_steps: usize,
 ) -> VfModel {
-    super::pin_faer_sequential();
     let wmax = s.iter().map(|z| z.im.abs()).fold(0.0, f64::max).max(1e-12);
     let mut vf = Vf::new(
         s,
@@ -903,7 +878,7 @@ pub fn fit_auto_opts(
     max_poles: usize,
     opts: &Options,
 ) -> VfModel {
-    super::pin_faer_sequential();
+    let _s = rsprobe::scope!("vector fit");
     let ns = s.len();
     let nf = data[0].len();
     let (delays, shifted) = without_delays(s, data, opts);
@@ -996,8 +971,8 @@ pub fn fit_auto_opts(
     let mut best = vf.model();
     let mut best_poles = (vf.pr.clone(), vf.pc.clone());
     let mut best_err = score(&vf);
-    crate::vflog!(
-        "[vf] start: {ns} samples x {nf} entries ({nq} identified), cpx={} real={} err={:.2e} (tol={tol:.0e}, max_cpx={max_cpx})",
+    rsprobe::debug!(
+        "start: {ns} samples x {nf} entries ({nq} identified), cpx={} real={} err={:.2e} (tol={tol:.0e}, max_cpx={max_cpx})",
         vf.pc.len(),
         vf.pr.len(),
         best_err
@@ -1050,12 +1025,12 @@ pub fn fit_auto_opts(
                     vf.pr = pr_bak;
                     vf.pc = pc_bak;
                     vf.compute_residues();
-                    crate::vflog!(
-                    "[vf]   skim rejected ({n_before} -> {n_after} poles would cost err {pre_err:.2e} -> {post_err:.2e})"
+                    rsprobe::debug!(
+                    "skim rejected ({n_before} -> {n_after} poles would cost err {pre_err:.2e} -> {post_err:.2e})"
                 );
                 } else {
-                    crate::vflog!(
-                        "[vf]   skim: {} -> {} poles (err {pre_err:.2e} -> {post_err:.2e})",
+                    rsprobe::debug!(
+                        "skim: {} -> {} poles (err {pre_err:.2e} -> {post_err:.2e})",
                         n_before,
                         vf.pr.len() + vf.pc.len()
                     );
@@ -1063,8 +1038,8 @@ pub fn fit_auto_opts(
             }
             let e = score(&vf);
             if e < best_err {
-                crate::vflog!(
-                    "[vf]   +pair@w={w:.3}: cpx={} real={} err={e:.2e} (improved)",
+                rsprobe::debug!(
+                    "+pair@w={w:.3}: cpx={} real={} err={e:.2e} (improved)",
                     vf.pc.len(),
                     vf.pr.len()
                 );
@@ -1075,8 +1050,8 @@ pub fn fit_auto_opts(
                 tried.clear();
             } else {
                 misses += 1;
-                crate::vflog!(
-                "[vf]   +pair@w={w:.3}: cpx={} real={} err={e:.2e} (miss {misses}/{}, best {best_err:.2e})",
+                rsprobe::debug!(
+                "+pair@w={w:.3}: cpx={} real={} err={e:.2e} (miss {misses}/{}, best {best_err:.2e})",
                 vf.pc.len(),
                 vf.pr.len(),
                 opts.patience
@@ -1093,8 +1068,8 @@ pub fn fit_auto_opts(
         }
         let wide = start_at(spread_cpx(n2, wmax), best_poles.0.clone());
         let e = score(&wide);
-        crate::vflog!(
-            "[vf]   doubled: cpx={} real={} err={e:.2e} (best {best_err:.2e})",
+        rsprobe::debug!(
+            "doubled: cpx={} real={} err={e:.2e} (best {best_err:.2e})",
             wide.pc.len(),
             wide.pr.len()
         );
@@ -1117,7 +1092,7 @@ pub fn fit_auto_opts(
         full.compute_residues();
         best = full.model();
     }
-    crate::vflog!("[vf] done: {} poles, err={best_err:.2e}", best.poles.len());
+    rsprobe::debug!("done: {} poles, err={best_err:.2e}", best.poles.len());
     best.delay = delays;
     best
 }
@@ -1266,11 +1241,33 @@ mod par_tests {
         let (s, data) = synth(300, 196, 10); // 14-port worth of entries
         for threads in [1usize, 8] {
             let workers = std::sync::Arc::new(rspool::Workers::new(threads).unwrap());
-            let t = std::time::Instant::now();
-            let m = rspool::install(workers, || fit_auto(&s, &data, 1e-6, 24));
+            let ctx = rsprobe::Context::builder()
+                .threshold(rsprobe::Level::DEBUG)
+                .build();
+            let m = {
+                let _on = ctx.enter();
+                rspool::install(workers, || fit_auto(&s, &data, 1e-6, 24))
+            };
+            let record = ctx.record();
+            let get = |path: &[&str], measure: &str| {
+                record
+                    .find(path)
+                    .map_or(0, |n| record.nodes[n as usize].get(measure))
+            };
+            let phase = |name: &str| {
+                format!(
+                    "{name} {:.0} ms in {} calls",
+                    get(&["vector fit", name], "wall") as f64 * 1e-6,
+                    get(&["vector fit", name], "calls")
+                )
+            };
             eprintln!(
-                "threads={threads}: {:?} ({} poles)",
-                t.elapsed(),
+                "threads={threads}: {:.0} ms, {} relocations, {}, {}, {} ({} poles)",
+                get(&["vector fit"], "wall") as f64 * 1e-6,
+                get(&["vector fit"], "relocations"),
+                phase("sigma"),
+                phase("poles"),
+                phase("residues"),
                 m.poles.len()
             );
         }

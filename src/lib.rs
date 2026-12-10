@@ -4,9 +4,10 @@
 //! with COMMON poles. Ported (compact, clean-room from the algorithm) from the author's
 //! Python package [Vectorfitting](https://github.com/milanofthe/Vectorfitting).
 //!
-//! Self-contained: depends only on `faer` (dense LS/eigensolve) and `num_complex`, so this module
-//! is extractable as a standalone crate. [`fit`] is the fixed-order primitive; [`fit_auto`] grows
-//! and skims the pole set to the minimal one that meets a target error.
+//! The dense QR, least squares, SVD and Schur form come from `rslab`, the workers from `rspool`
+//! and the scopes, measures and events of the fit phases from `rsprobe`. [`fit`] is the
+//! fixed-order primitive; [`fit_auto`] grows and skims the pole set to the minimal one that meets
+//! a target error.
 //!
 //! Per relocation step: identify the weighting sigma with a RELAXED constant `d_relax` (so the pole
 //! relocation is not biased by the sigma(inf)=1 normalisation), get the new poles as the zeros of sigma
@@ -17,36 +18,6 @@
 use num_complex::Complex;
 
 pub type C = Complex<f64>;
-
-/// Pin faer's process-global parallelism to sequential, once. The LS panels
-/// here are small (2*ns x order), so faer-internal parallelism buys nothing:
-/// but its pool-width-dependent reductions would break the bit-identical
-/// guarantee of the (entry-parallel) fit. Self-contained (no dependency on
-/// the host crate) so the module stays extractable as a standalone crate.
-pub(crate) fn pin_faer_sequential() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| faer::set_global_parallelism(faer::Par::Seq));
-}
-
-/// Stage logging gate: `VECTFIT_LOG` set (non-empty, not "0"), read once.
-/// `[vf]` lines go to stderr.
-pub(crate) fn log_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VECTFIT_LOG")
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false)
-    })
-}
-
-macro_rules! vflog {
-    ($($arg:tt)*) => {
-        if $crate::log_on() {
-            eprintln!($($arg)*);
-        }
-    };
-}
-pub(crate) use vflog;
 
 mod delay;
 mod engine;

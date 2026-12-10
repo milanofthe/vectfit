@@ -27,7 +27,7 @@
 
 use std::f64::consts::TAU;
 
-use faer::Mat;
+use super::engine::eigenvalues;
 
 use super::ratmodel::RationalModel;
 use super::C;
@@ -146,7 +146,7 @@ fn phi_matrix(y: &[C], p: usize) -> Vec<f64> {
 }
 
 /// Smallest eigenvalue and its (unit) eigenvector of a `pxp` real symmetric matrix. Closed-form for
-/// `p <= 2` (the common port counts, exact and fast); for `p > 2` the faer general eigensolver gives
+/// `p <= 2` (the common port counts, exact and fast); for `p > 2` the general eigensolver gives
 /// the value and inverse iteration the vector.
 fn sym_min_eig(phi: &[f64], p: usize) -> (f64, Vec<f64>) {
     if p == 1 {
@@ -168,9 +168,8 @@ fn sym_min_eig(phi: &[f64], p: usize) -> (f64, Vec<f64>) {
         let n = (v[0] * v[0] + v[1] * v[1]).sqrt().max(1e-300);
         return (lam, vec![v[0] / n, v[1] / n]);
     }
-    // General p: value from faer, eigenvector by inverse iteration on the shifted matrix.
-    let mat = Mat::<f64>::from_fn(p, p, |i, j| phi[i * p + j]);
-    let lam = match mat.eigenvalues() {
+    // General p: value from the Schur form, eigenvector by inverse iteration on the shifted matrix.
+    let lam = match eigenvalues(phi, p) {
         Ok(e) => e.iter().map(|c| c.re).fold(f64::INFINITY, f64::min),
         Err(_) => phi
             .iter()
@@ -431,8 +430,7 @@ fn hamiltonian_crossings(model: &RationalModel) -> Vec<f64> {
             set(&mut m, n + i, n + j, m22);
         }
     }
-    let mat = Mat::<f64>::from_fn(dim, dim, |i, j| m[i * dim + j]);
-    let Ok(eigs) = mat.eigenvalues() else {
+    let Ok(eigs) = eigenvalues(&m, dim) else {
         return Vec::new();
     };
     let mut out = Vec::new();
