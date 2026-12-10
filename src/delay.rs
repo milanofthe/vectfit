@@ -7,16 +7,12 @@ use std::f64::consts::TAU;
 
 use super::C;
 
-/// The samples of `s` (on the `j*omega` axis) in order of frequency.
 fn by_frequency(s: &[C]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..s.len()).collect();
     order.sort_by(|&a, &b| s[a].im.total_cmp(&s[b].im));
     order
 }
 
-/// The entry `e` of `data` at the samples `order` as `(omega, phase, magnitude)`, the phase unwrapped
-/// from sample to sample (taking it to turn by less than half a turn between two neighbouring
-/// samples); the samples where it is zero are left out.
 fn unwrapped(s: &[C], data: &[Vec<C>], order: &[usize], e: usize) -> Vec<(f64, f64, f64)> {
     let mut prev: Option<f64> = None;
     order
@@ -97,8 +93,6 @@ pub fn phase_slope(s: &[C], data: &[Vec<C>]) -> Vec<f64> {
 mod tests {
     use super::*;
 
-    /// A delayed rational entry: the delay is its phase slope where the rational part is flat in
-    /// phase (a constant), and a fit with it needs no pole for the propagation.
     #[test]
     fn the_phase_slope_of_a_delay_is_the_delay() {
         let tau = 7.0;

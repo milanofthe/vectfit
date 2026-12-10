@@ -27,8 +27,12 @@
 
 use std::f64::consts::TAU;
 
-use faer::Mat;
-
+use super::constants::{
+    CROSSING_MERGE, CROSSING_MIN_FREQ, CROSSING_RE_SHARE, DC_PROXY, ENFORCE_MARGIN,
+    FIT_ERROR_GROWTH, FIT_ERROR_SLACK, INVERSE_ITERATION_SHIFT, MARGIN_GAIN, PASSIVITY_TOL,
+    RIDGE_SHARE, SCALE_FLOOR, TINY,
+};
+use super::engine::eigenvalues;
 use super::ratmodel::RationalModel;
 use super::C;
 
@@ -80,9 +84,6 @@ pub struct EnforceReport {
     pub success: bool,
 }
 
-// -- small dense linear algebra on flat row-major Vec<f64> ---------------------
-
-/// Invert a `pxp` row-major matrix by Gauss-Jordan with partial pivoting. `None` if singular.
 fn inv(a: &[f64], p: usize) -> Option<Vec<f64>> {
     let mut m = a.to_vec();
     let mut inv = vec![0.0; p * p];
@@ -90,7 +91,6 @@ fn inv(a: &[f64], p: usize) -> Option<Vec<f64>> {
         inv[i * p + i] = 1.0;
     }
     for col in 0..p {
-        // pivot
         let mut piv = col;
         let mut best = m[col * p + col].abs();
         for r in col + 1..p {
@@ -100,7 +100,7 @@ fn inv(a: &[f64], p: usize) -> Option<Vec<f64>> {
                 piv = r;
             }
         }
-        if best < 1e-300 {
+        if best < TINY {
             return None;
         }
         if piv != col {
@@ -131,10 +131,7 @@ fn inv(a: &[f64], p: usize) -> Option<Vec<f64>> {
     Some(inv)
 }
 
-// -- Hermitian part and its spectrum -------------------------------------------
-
-/// `Phi = (1/2)(Y + Y^H)` reduced to its real symmetric part (exact for a reciprocal, symmetric `Y`;
-/// the symmetric part of `Re{Y}` otherwise), as a `pxp` row-major matrix.
+// https://github.com/milanofthe/vectfit/issues/7
 fn phi_matrix(y: &[C], p: usize) -> Vec<f64> {
     let mut phi = vec![0.0; p * p];
     for i in 0..p {
@@ -145,9 +142,7 @@ fn phi_matrix(y: &[C], p: usize) -> Vec<f64> {
     phi
 }
 
-/// Smallest eigenvalue and its (unit) eigenvector of a `pxp` real symmetric matrix. Closed-form for
-/// `p <= 2` (the common port counts, exact and fast); for `p > 2` the faer general eigensolver gives
-/// the value and inverse iteration the vector.
+// https://github.com/milanofthe/vectfit/issues/7
 fn sym_min_eig(phi: &[f64], p: usize) -> (f64, Vec<f64>) {
     if p == 1 {
         return (phi[0], vec![1.0]);
@@ -157,20 +152,17 @@ fn sym_min_eig(phi: &[f64], p: usize) -> (f64, Vec<f64>) {
         let mid = 0.5 * (a + d);
         let r = (0.25 * (a - d) * (a - d) + b * b).sqrt();
         let lam = mid - r;
-        // (Phi - lambda*I) is rank-1; a null vector is [b, lambda-a] (or an axis if b~0).
-        let v = if b.abs() > 1e-300 {
+        let v = if b.abs() > TINY {
             [b, lam - a]
         } else if a <= d {
             [1.0, 0.0]
         } else {
             [0.0, 1.0]
         };
-        let n = (v[0] * v[0] + v[1] * v[1]).sqrt().max(1e-300);
+        let n = (v[0] * v[0] + v[1] * v[1]).sqrt().max(TINY);
         return (lam, vec![v[0] / n, v[1] / n]);
     }
-    // General p: value from faer, eigenvector by inverse iteration on the shifted matrix.
-    let mat = Mat::<f64>::from_fn(p, p, |i, j| phi[i * p + j]);
-    let lam = match mat.eigenvalues() {
+    let lam = match eigenvalues(phi, p) {
         Ok(e) => e.iter().map(|c| c.re).fold(f64::INFINITY, f64::min),
         Err(_) => phi
             .iter()
@@ -178,8 +170,11 @@ fn sym_min_eig(phi: &[f64], p: usize) -> (f64, Vec<f64>) {
             .cloned()
             .fold(f64::INFINITY, f64::min),
     };
-    let spread = phi.iter().fold(0.0f64, |m, &v| m.max(v.abs())).max(1e-12);
-    let mu = lam - 1e-4 * spread; // shift just below lambda_min so (Phi - mu*I) is invertible
+    let spread = phi
+        .iter()
+        .fold(0.0f64, |m, &v| m.max(v.abs()))
+        .max(SCALE_FLOOR);
+    let mu = lam - INVERSE_ITERATION_SHIFT * spread;
     let shifted: Vec<f64> = (0..p * p)
         .map(|k| phi[k] - if k / p == k % p { mu } else { 0.0 })
         .collect();
@@ -190,35 +185,27 @@ fn sym_min_eig(phi: &[f64], p: usize) -> (f64, Vec<f64>) {
             for i in 0..p {
                 nx[i] = (0..p).map(|j| inv_s[i * p + j] * x[j]).sum();
             }
-            let nrm = nx.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
+            let nrm = nx.iter().map(|v| v * v).sum::<f64>().sqrt().max(TINY);
             x = nx.iter().map(|v| v / nrm).collect();
         }
     }
     (lam, x)
 }
 
-/// `(lambda_min, eigenvector of lambda_min)` of the Hermitian part of `Y` at one frequency.
 fn min_eig(y: &[C], p: usize) -> (f64, Vec<f64>) {
     sym_min_eig(&phi_matrix(y, p), p)
 }
 
-/// Dense log-frequency grid over the model's **validity range**: the fitted band plus a modest
-/// guard (a transient simulator can excite just outside the band), the near-DC limit, and a far
-/// asymptotic point (`Y(inf) = D` must itself be positive-real). We deliberately do NOT chase
-/// passivity far out of band: there the fit is pure extrapolation and forcing it corrupts the
-/// in-band model.
+// https://github.com/milanofthe/vectfit/issues/7
 fn scan_grid(model: &RationalModel, n: usize) -> Vec<f64> {
     let flo = model.fmin * 0.2;
     let fhi = model.fmax * 2.0;
     let mut g = Vec::with_capacity(2 * n + 2);
-    g.push(model.fmax * 1e-6); // omega->0 proxy
+    g.push(model.fmax * DC_PROXY);
     let (la, lb) = (flo.ln(), fhi.ln());
     for i in 0..n {
         g.push((la + (lb - la) * i as f64 / (n as f64 - 1.0)).exp());
     }
-    // A dense LINEAR in-band grid too: log spacing under-samples the high end of the band where a
-    // thin resonant violation notch can hide between log points (would make a "passive" claim
-    // unreliable vs a linear-grid verifier).
     let nl = n.max(1);
     for i in 0..nl {
         g.push(model.fmin + (model.fmax - model.fmin) * i as f64 / (nl as f64 - 1.0).max(1.0));
@@ -226,7 +213,6 @@ fn scan_grid(model: &RationalModel, n: usize) -> Vec<f64> {
     g
 }
 
-/// Scan `lambda_min(Phi(omega))` on the grid; return `(margin, worst_freq, bands)`.
 fn scan(model: &RationalModel, grid: &[f64]) -> (f64, f64, Vec<(f64, f64)>) {
     let p = model.n_ports;
     let mut margin = f64::INFINITY;
@@ -240,8 +226,7 @@ fn scan(model: &RationalModel, grid: &[f64]) -> (f64, f64, Vec<(f64, f64)>) {
             worst_f = f;
         }
     }
-    // Violation bands: contiguous runs of lambda_min < 0 (boundaries bisection-refined).
-    let tol = -1e-12 * model_scale(model);
+    let tol = -PASSIVITY_TOL * model_scale(model);
     let mut bands = Vec::new();
     let mut i = 0;
     while i < grid.len() {
@@ -269,8 +254,6 @@ fn scan(model: &RationalModel, grid: &[f64]) -> (f64, f64, Vec<(f64, f64)>) {
     (margin, worst_f, bands)
 }
 
-/// Bisect the sign change of `lambda_min(Phi)` between `fa` (violating or not) and `fb` to locate a band
-/// boundary frequency [Hz].
 fn refine(model: &RationalModel, fa: f64, fb: f64) -> f64 {
     let p = model.n_ports;
     let (mut a, mut b) = (fa, fb);
@@ -287,12 +270,10 @@ fn refine(model: &RationalModel, fa: f64, fb: f64) -> f64 {
     0.5 * (a + b)
 }
 
-/// A representative conductance scale: the max diagonal `Re{Y(j*omega)}` over the validity band (the
-/// actual level `Re{Y}` sits at), for scale-relative tolerances and the enforcement target margin.
-/// Falls back to `|D|` if the band evaluation is degenerate.
+// https://github.com/milanofthe/vectfit/issues/7
 fn model_scale(model: &RationalModel) -> f64 {
     let p = model.n_ports;
-    let mut s = 1e-12f64;
+    let mut s = SCALE_FLOOR;
     for &f in &scan_grid(model, 48) {
         let y = model.eval(f);
         for i in 0..p {
@@ -302,24 +283,19 @@ fn model_scale(model: &RationalModel) -> f64 {
     for i in 0..p {
         s = s.max(model.d[i * p + i].abs());
     }
-    s.max(1e-12)
+    s.max(SCALE_FLOOR)
 }
 
-// -- real state-space realisation + Hamiltonian crossings ----------------------
-
 struct Realization {
-    a: Vec<f64>,    // NxN
-    b: Vec<f64>,    // Nxp
-    c: Vec<f64>,    // pxN
-    dmat: Vec<f64>, // pxp
+    a: Vec<f64>,
+    b: Vec<f64>,
+    c: Vec<f64>,
+    dmat: Vec<f64>,
     n: usize,
     p: usize,
 }
 
-/// Build the **normalised** (`s_n = s/K`, `K = 2*pi*fmax`) real state-space realisation of `Y`
-/// (ignoring the `sE` feedthrough, which contributes only to the imaginary part on `j*omega` and so
-/// does not affect `Phi`). Real pole -> `p` states; complex pair -> `2p` real states (2x2 rotation
-/// blocks). `C(s_nI - A)^{-1}B + D` reconstructs the (physical-equal) admittance.
+// https://github.com/milanofthe/vectfit/issues/7
 fn realize(model: &RationalModel) -> Realization {
     let p = model.n_ports;
     let k = TAU * model.fmax;
@@ -372,16 +348,13 @@ fn realize(model: &RationalModel) -> Realization {
     }
 }
 
-/// Purely-imaginary eigenfrequencies [Hz] of the positive-real Hamiltonian matrix
-/// `M = [[A - B R^-1 C, -B R^-1 B^T],[C^T R^-1 C, -A^T + C^T R^-1 B^T]]`, `R = D + D^T`: the frequencies
-/// where an eigenvalue of `Phi` crosses zero. Empty if `R` is singular.
+// https://github.com/milanofthe/vectfit/issues/7
 fn hamiltonian_crossings(model: &RationalModel) -> Vec<f64> {
     let r = realize(model);
     let (n, p) = (r.n, r.p);
     if n == 0 {
         return Vec::new();
     }
-    // R = D + D^T and its inverse.
     let mut rmat = vec![0.0; p * p];
     for i in 0..p {
         for j in 0..p {
@@ -391,10 +364,8 @@ fn hamiltonian_crossings(model: &RationalModel) -> Vec<f64> {
     let Some(rinv) = inv(&rmat, p) else {
         return Vec::new();
     };
-    // helpers on r's flat blocks
-    let bt = |i: usize, j: usize| r.b[j * p + i]; // B^T[i,j] = B[j,i]
-    let ct = |i: usize, j: usize| r.c[j * n + i]; // C^T[i,j] = C[j,i]
-                                                  // Rinv*C  (pxn), Rinv*B^T (pxn)
+    let bt = |i: usize, j: usize| r.b[j * p + i];
+    let ct = |i: usize, j: usize| r.c[j * n + i];
     let mut ric = vec![0.0; p * n];
     let mut rib = vec![0.0; p * n];
     for i in 0..p {
@@ -414,11 +385,10 @@ fn hamiltonian_crossings(model: &RationalModel) -> Vec<f64> {
     let set = |m: &mut Vec<f64>, i: usize, j: usize, v: f64| m[i * dim + j] = v;
     for i in 0..n {
         for j in 0..n {
-            // M11 = A - B*(Rinv*C)
             let mut m11 = r.a[i * n + j];
-            let mut m12 = 0.0; // -B*(Rinv*B^T)
-            let mut m21 = 0.0; // C^T*(Rinv*C)
-            let mut m22 = -r.a[j * n + i]; // -A^T
+            let mut m12 = 0.0;
+            let mut m21 = 0.0;
+            let mut m22 = -r.a[j * n + i];
             for l in 0..p {
                 m11 -= r.b[i * p + l] * ric[l * n + j];
                 m12 -= r.b[i * p + l] * rib[l * n + j];
@@ -431,44 +401,38 @@ fn hamiltonian_crossings(model: &RationalModel) -> Vec<f64> {
             set(&mut m, n + i, n + j, m22);
         }
     }
-    let mat = Mat::<f64>::from_fn(dim, dim, |i, j| m[i * dim + j]);
-    let Ok(eigs) = mat.eigenvalues() else {
+    let Ok(eigs) = eigenvalues(&m, dim) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for e in eigs {
-        // purely imaginary: |Re| << |Im|
-        if e.im.abs() > 1e-9 && e.re.abs() <= 1e-6 * e.im.abs() {
+        if e.im.abs() > CROSSING_MIN_FREQ && e.re.abs() <= CROSSING_RE_SHARE * e.im.abs() {
             let wn = e.im.abs();
-            out.push(wn * model.fmax); // s_n = j*wn, physical f = wn*fmax
+            out.push(wn * model.fmax);
         }
     }
     out.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    out.dedup_by(|a, b| (*a - *b).abs() <= 1e-3 * a.abs());
+    out.dedup_by(|a, b| (*a - *b).abs() <= CROSSING_MERGE * a.abs());
     out
 }
-
-// -- public check --------------------------------------------------------------
 
 /// Assess passivity of `model`: dense-grid `lambda_min(Phi)` scan (authoritative margin + bands) with the
 /// Hamiltonian crossing frequencies as a localisation cross-check.
 pub fn check(model: &RationalModel) -> PassivityReport {
     let crossings = hamiltonian_crossings(model);
-    // Grid: dense log scan + a cluster of points around each Hamiltonian crossing (so a thin
-    // violation notch between grid points is not missed).
+    // https://github.com/milanofthe/vectfit/issues/7
     let mut grid = scan_grid(model, 600);
     for &fc in &crossings {
         for d in [-2e-2, -5e-3, 5e-3, 2e-2] {
             grid.push(fc * (1.0 + d));
         }
     }
-    // Clamp to the validity range (<= 2*fmax): a crossing/notch beyond it is pure extrapolation.
     let fhi = model.fmax * 2.0;
     grid.retain(|f| f.is_finite() && *f > 0.0 && *f <= fhi);
     grid.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let (margin, worst_freq, bands) = scan(model, &grid);
     PassivityReport {
-        passive: margin >= -1e-12 * model_scale(model),
+        passive: margin >= -PASSIVITY_TOL * model_scale(model),
         margin,
         worst_freq,
         bands,
@@ -476,13 +440,8 @@ pub fn check(model: &RationalModel) -> PassivityReport {
     }
 }
 
-// -- enforcement (Gustavsen FRP-style residue perturbation) -------------------
-
-/// The (normalised) residue/`D` degrees of freedom, laid out per symmetric matrix entry
-/// `sigma = (a,b)` with `a <= b`, then per pole. Perturbing a symmetric entry mirrors to `(b,a)`, so
-/// `Y` stays reciprocal (and `Phi` stays real symmetric).
+// https://github.com/milanofthe/vectfit/issues/7
 struct DofLayout {
-    /// symmetric entries (a,b), a <= b
     sym: Vec<(usize, usize)>,
     nr: usize,
     nc: usize,
@@ -502,7 +461,6 @@ impl DofLayout {
             nc: model.cpx_poles.len(),
         }
     }
-    /// DOFs per symmetric entry: 1 (D) + nr (real residues) + 2*nc (complex residues).
     fn per_entry(&self) -> usize {
         1 + self.nr + 2 * self.nc
     }
@@ -511,8 +469,6 @@ impl DofLayout {
     }
 }
 
-/// Add `alpha*x` (normalised residue/`D` perturbation) into the physical model, mirroring each
-/// symmetric entry so `Y` stays reciprocal (residues scale by `K` back to physical).
 fn apply_perturbation(
     model: &mut RationalModel,
     layout: &DofLayout,
@@ -560,11 +516,8 @@ pub fn enforce(model: &mut RationalModel, max_iter: usize) -> EnforceReport {
     let p = model.n_ports;
     let k = TAU * model.fmax;
     let scale = model_scale(model);
-    let target = 1e-4 * scale; // small positive margin (headroom for transient sim / thin notches)
-                               // Fit-error ceiling for the trust region: passivity (a hard requirement for transient
-                               // stability) is worth a bounded fit-error growth, but never a blow-up. The achieved error is
-                               // reported so the caller sees the trade-off.
-    let fit_cap = (fit_before * 20.0).max(fit_before + 3e-3);
+    let target = ENFORCE_MARGIN * scale;
+    let fit_cap = (fit_before * FIT_ERROR_GROWTH).max(fit_before + FIT_ERROR_SLACK);
     let layout = DofLayout::new(model);
     let ndof = layout.n_dof();
 
@@ -575,10 +528,7 @@ pub fn enforce(model: &mut RationalModel, max_iter: usize) -> EnforceReport {
             break;
         }
         iters += 1;
-        // Build well-separated control points where lambda_min < target (dedup collinear clusters:
-        // one point per ~3 % frequency step keeps the least-squares well-conditioned). The
-        // Hamiltonian crossing frequencies are added densely so thin resonant violation notches
-        // between the log-grid points are caught.
+        // https://github.com/milanofthe/vectfit/issues/7
         let mut grid = scan_grid(model, 500);
         for &fc in &rep.crossings {
             for d in [-1.5e-2, -6e-3, -2e-3, 0.0, 2e-3, 6e-3, 1.5e-2] {
@@ -607,7 +557,7 @@ pub fn enforce(model: &mut RationalModel, max_iter: usize) -> EnforceReport {
                     continue;
                 }
                 let base = si * layout.per_entry();
-                row[base] += q; // D dof: phi = 1
+                row[base] += q;
                 for kk in 0..layout.nr {
                     let prn = model.real_poles[kk] / k;
                     row[base + 1 + kk] += q * (C::new(1.0, 0.0) / (sn - C::new(prn, 0.0))).re;
@@ -626,9 +576,7 @@ pub fn enforce(model: &mut RationalModel, max_iter: usize) -> EnforceReport {
         if rows.is_empty() {
             break;
         }
-        // Regularised least-squares in DOF space (there are more violation constraints than DOFs):
-        // minimise ||A x - c||^2 + lambda||x||^2 => (A^T A + lambda*I) x = A^T c. The ridge both conditions the normal
-        // matrix and keeps the perturbation ||x|| small (fit preservation).
+        // https://github.com/milanofthe/vectfit/issues/7
         let nviol = rows.len();
         let mut ata = vec![0.0f64; ndof * ndof];
         let mut atc = vec![0.0f64; ndof];
@@ -642,11 +590,11 @@ pub fn enforce(model: &mut RationalModel, max_iter: usize) -> EnforceReport {
                 }
             }
         }
-        let ridge = 1e-6
+        let ridge = RIDGE_SHARE
             * (0..ndof)
                 .map(|i| ata[i * ndof + i])
                 .fold(0.0f64, f64::max)
-                .max(1e-300);
+                .max(TINY);
         for i in 0..ndof {
             ata[i * ndof + i] += ridge;
         }
@@ -657,11 +605,7 @@ pub fn enforce(model: &mut RationalModel, max_iter: usize) -> EnforceReport {
         for i in 0..ndof {
             x[i] = (0..ndof).map(|j| ata_inv[i * ndof + j] * atc[j]).sum();
         }
-        // Trust region: take the largest damped step that improves the margin without pushing the
-        // fit error past the ceiling. Backtrack from a full step; break if none qualifies.
-        // Take the largest damped step that strictly improves the global margin without pushing the
-        // fit error past the ceiling. Strict (not target-sized) improvement lets small steps
-        // accumulate over iterations toward a passive model.
+        // https://github.com/milanofthe/vectfit/issues/7
         let base_margin = rep.margin;
         let snapshot = model.clone();
         let mut accepted = false;
@@ -670,7 +614,7 @@ pub fn enforce(model: &mut RationalModel, max_iter: usize) -> EnforceReport {
             apply_perturbation(model, &layout, &x, alpha, k);
             let m2 = check(model).margin;
             let e2 = model.sample_error();
-            if m2 > base_margin + 1e-9 * scale && e2 <= fit_cap {
+            if m2 > base_margin + MARGIN_GAIN * scale && e2 <= fit_cap {
                 accepted = true;
                 break;
             }
@@ -695,7 +639,6 @@ pub fn enforce(model: &mut RationalModel, max_iter: usize) -> EnforceReport {
 #[cfg(test)]
 mod eigtests {
     use super::sym_min_eig;
-    /// `Phi x = lambda_min x` and `lambda_min` correct for 2x2 and general symmetric matrices.
     fn check_pair(a: &[f64], p: usize, want_lam: f64) {
         let (lam, x) = sym_min_eig(a, p);
         assert!(
@@ -711,16 +654,16 @@ mod eigtests {
     }
     #[test]
     fn min_eig_2x2() {
-        check_pair(&[2.0, 1.0, 1.0, 2.0], 2, 1.0); // eig 1, 3
-        check_pair(&[3.0, 0.0, 0.0, 5.0], 2, 3.0); // diagonal
+        check_pair(&[2.0, 1.0, 1.0, 2.0], 2, 1.0);
+        check_pair(&[3.0, 0.0, 0.0, 5.0], 2, 3.0);
     }
     #[test]
     fn min_eig_3x3() {
-        check_pair(&[2.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 1.0, 3.0], 3, 2.0); // eig 2,2,4
+        check_pair(&[2.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 1.0, 3.0], 3, 2.0);
         check_pair(
             &[4.0, 1.0, 2.0, 1.0, 5.0, 3.0, 2.0, 3.0, 6.0],
             3,
             2.194397167422409,
-        ); // numeric lambda_min
+        );
     }
 }

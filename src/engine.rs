@@ -9,16 +9,17 @@
 //! equations a sample identifies its poles on the real combinations of its entries that span it
 //! (the many-port compression: the least-squares residual of any pole set is the same).
 
-use faer::linalg::solvers::SolveLstsq;
-use faer::Mat;
+use rslab::dense::{least_squares, qr_triangle, svd, Schur};
+use rslab::RslabError;
 use rspool::{Here, Work};
 
+use super::constants::{
+    BAND_TOP_FLOOR, COMPRESS_DROP, QR_NS_PER_FLOP, REAL_EIGENVALUE_SHARE, RELAX_FLOOR,
+    REL_FLOOR_MEDIAN, REL_FLOOR_PEAK, START_DAMPING,
+};
 use super::model::VfModel;
 use super::C;
 
-/// Partial-fraction basis at `s = j*omega`, written into caller-owned slices (no allocation):
-/// `xs` = the sigma part [real, cpx-re, cpx-im]; `xf` = [const?, diff?, sqrt?] ++ `xs`. A free function so
-/// the caller can fill its scratch buffers while holding the (disjoint) pole fields by ref.
 #[allow(clippy::too_many_arguments)]
 fn fill_x_into(
     s: C,
@@ -48,50 +49,14 @@ fn fill_x_into(
         o += 1;
     }
     if fit_sqrt {
-        // Skin-effect branch term sqrt(s) (principal branch): on the j*omega axis
-        // sqrt(j*omega) = (1+j)*sqrt(omega/2): one REAL coefficient captures the
-        // Kramers-Kronig-consistent resistance+inductance pair that a rational
-        // basis can only chase with spurious poles.
+        // https://github.com/milanofthe/vectfit/issues/6
         xf[o] = s.sqrt();
         o += 1;
     }
     xf[o..].copy_from_slice(xs);
 }
 
-/// The least-squares weight of every equation, `wt[sample][entry]`: the one definition of the
-/// error a fit is judged on (the fit itself, [`crate::ratmodel::RationalModel::sample_error`]).
-///
-/// Relative (`relative`): the inverse magnitude of the sample. A matrix response spans a huge
-/// magnitude range across entries (a spiral's off-diagonal Y is ~1000x its diagonal); plain
-/// absolute least-squares fits the large entries and leaves the small ones at ~10% relative
-/// error: invisible to an absolute residual, so the order growth stops too early. Weighting
-/// every equation by 1/|data| makes each entry fit to its OWN relative accuracy and the
-/// convergence metric track relative error. The magnitude is floored per entry at a share of
-/// its MEDIAN magnitude, not the band peak: a sharp resonance peak would otherwise raise the
-/// floor so far that every off-peak sample of the entry is under-weighted: the fit then reports
-/// convergence while the off-peak band (where L/Q curves live) is wrong. The small peak term
-/// keeps true transmission zeros from being weighted as noise.
-///
-/// Absolute: every equation alike, the error an absolute one (a response with an absolute
-/// tolerance, as S, whose -80 dB couplings would otherwise be fitted to the relative accuracy
-/// of the others, noise and all).
-/// The magnitude floor of a relative weight, as a share of the entry's median magnitude
-/// ([`weights`]). Source: not measured; set with the relative weighting, low enough that the
-/// off-resonance band of an entry keeps its own relative accuracy.
-/// What a flop of a per-entry least-squares factorization costs (ns), counted
-/// as `4 n c^2` for `2 n` rows and `c` columns: the estimate that decides how
-/// wide the entries run on the lent workers. Measured on one thread of a Ryzen
-/// 9 5950X with the 14-port case of `fit_multiport_timing` (300 samples, 196
-/// entries): 0.16 ns for the QR of the pole relocation over 9.9e9 flops, and
-/// 0.21 ns for the pivoted QR and solve of the residues over 3.2e9.
-const QR_NS_PER_FLOP: f64 = 0.2;
-const REL_FLOOR_MEDIAN: f64 = 0.05;
-
-/// The magnitude floor of a relative weight, as a share of the entry's peak magnitude
-/// ([`weights`]): a true transmission zero is weighted as at most this far below the peak, not
-/// as noise to be fitted exactly. Source: not measured; set with the relative weighting.
-const REL_FLOOR_PEAK: f64 = 1e-6;
-
+// https://github.com/milanofthe/vectfit/issues/6
 pub(crate) fn weights(data: &[Vec<C>], relative: bool) -> Vec<Vec<f64>> {
     let nf = data[0].len();
     if !relative {
@@ -113,7 +78,9 @@ pub(crate) fn weights(data: &[Vec<C>], relative: bool) -> Vec<Vec<f64>> {
 }
 
 /// What a fit holds besides its poles, how it weighs the samples, where it starts and how it
-/// searches the order ([`fit_auto_opts`]).
+/// searches the order ([`fit_auto_opts`]). The default is the admittance fit: the proportional
+/// term, no sqrt(s) term, relative weights, no delays, the spread start, and the order search of
+/// [`fit_auto`].
 #[derive(Clone, Debug)]
 pub struct Options {
     /// The proportional term `s*h` per entry: an admittance or impedance grows with frequency
@@ -153,8 +120,6 @@ pub struct Options {
 }
 
 impl Default for Options {
-    /// The admittance fit: the proportional term, no sqrt(s) term, relative weights, no delays, the
-    /// spread start, and the order search of [`fit_auto`].
     fn default() -> Self {
         Options {
             proportional: true,
@@ -166,46 +131,38 @@ impl Default for Options {
             skim_slack: 1.05,
             relocations: 8,
             patience: 3,
-            relax_floor: 1e-12,
+            relax_floor: RELAX_FLOOR,
             max_error: false,
         }
     }
 }
 
 struct Vf<'a> {
-    s: &'a [C],         // j*omega samples (normalised)
-    data: &'a [Vec<C>], // [sample][entry]
+    s: &'a [C],
+    data: &'a [Vec<C>],
     nf: usize,
-    // the LS weights wt[sample][entry] ([`weights`]); all one where `uniform`
     wt: Vec<Vec<f64>>,
     uniform: bool,
-    // the entries the rms error is averaged over (`nf`, or the entries a compressed response
-    // stands for)
     norm_entries: usize,
     relax_floor: f64,
     fit_const: bool,
     fit_diff: bool,
     fit_sqrt: bool,
-    pr: Vec<f64>, // real poles (negative)
-    pc: Vec<C>,   // complex poles, one per c.c. pair (Re<0, Im>0)
-    // F residues per entry, and const/diff
-    rr: Vec<Vec<C>>, // [entry][real pole]
-    rc: Vec<Vec<C>>, // [entry][cpx pole]
+    pr: Vec<f64>,
+    pc: Vec<C>,
+    rr: Vec<Vec<C>>,
+    rc: Vec<Vec<C>>,
     cst: Vec<C>,
     dif: Vec<C>,
     sqt: Vec<C>,
-    // sigma residues + relaxation
     sr: Vec<f64>,
     sc: Vec<C>,
     d_relax: f64,
-    // reused scratch for the cached partial fractions (xf: n*nrf, xs: n*nrs)
     xf: Vec<C>,
     xs: Vec<C>,
 }
 
 impl<'a> Vf<'a> {
-    /// New workspace over samples `s` / response `data` seeded with the given initial poles,
-    /// weighted relatively per entry (`relative`) or absolutely ([`weights`]).
     fn new(s: &'a [C], data: &'a [Vec<C>], pc: Vec<C>, pr: Vec<f64>, relative: bool) -> Self {
         let nf = data[0].len();
         Vf {
@@ -244,7 +201,6 @@ impl<'a> Vf<'a> {
         self.pr.len() + 2 * self.pc.len()
     }
 
-    /// Cache the partial fractions for all samples into the reused scratch buffers.
     fn cache_x(&mut self) {
         let (n, nrf, nrs) = (self.s.len(), self.nrf(), self.nrs());
         self.xf.resize(n * nrf, C::new(0.0, 0.0));
@@ -267,136 +223,97 @@ impl<'a> Vf<'a> {
         }
     }
 
-    /// Relaxed sigma identification: solve for the sigma residues and the relaxation constant `d_relax`
-    /// jointly over ALL entries (common poles), with a normalisation row that forbids the
-    /// trivial sigma==0. The per-entry F residues are nuisance unknowns here (refit later). Where
-    /// `|d_relax|` comes out below the floor, it is fixed there (its sign kept) and sigma is solved
-    /// again without the normalisation row, the `d` column on the right-hand side (Gustavsen).
+    // https://github.com/milanofthe/vectfit/issues/6
     fn compute_sigma(&mut self) {
+        let _s = rsprobe::scope!(DEBUG, "sigma");
         let (n, nf) = (self.s.len(), self.nf);
         let (nrf, nrs) = (self.nrf(), self.nrs());
-        let nu = nrs + 1; // sigma residues + d_relax (the only shared unknowns)
+        let nu = nrs + 1;
         if 2 * n <= nrf {
-            return; // a per-entry block cannot determine its F residues: keep current poles
+            return;
         }
         self.cache_x();
-        // FAST (Deschrijver): the per-entry F residues are nuisance unknowns. For each entry,
-        // QR `[X_F | -X_S*D | -D]` and keep only the sigma-block R22 (the rows orthogonal to X_F's
-        // column space): this eliminates the F residues. Stacking R22 over entries gives a
-        // SMALL shared sigma system (nf*rblk+1 x nu) instead of the full nf*nrf+nu-wide one. The
-        // data RHS is 0, so the projected RHS is 0 and Q is never needed.
         let ncol = nrf + nu;
-        let rblk = (2 * n).min(ncol) - nrf; // R22 rows each entry contributes
-        if nf * rblk + 1 < nu {
-            return; // stacked sigma system under-determined (rows < cols): keep current poles
+        let r22_rows = (2 * n).min(ncol) - nrf;
+        if nf * r22_rows + 1 < nu {
+            return;
         }
         let (xf, xs, data) = (&self.xf, &self.xs, self.data);
-        let mut rr = Mat::<f64>::zeros(nf * rblk + 1, nu);
         let wt = &self.wt;
-        // The per-entry QRs are independent (disjoint R22 blocks) and dominate the
-        // fit cost on multiport responses (nf = p^2 entries): run them on the
-        // workers the caller lends. Assembly stays in entry order, so the stacked
-        // sigma system (and the whole fit) is bit-identical to the serial path.
         let qrs = Work::ns((nf * 4 * n * ncol * ncol) as f64 * QR_NS_PER_FLOP);
         let r22: Vec<Vec<f64>> = rspool::map::<Here, _>(nf, qrs, |e| {
-            {
-                let ae = Mat::<f64>::from_fn(2 * n, ncol, |r, c| {
-                    let imag = r >= n;
-                    let k = if imag { r - n } else { r };
-                    let v: C = if c < nrf {
-                        xf[k * nrf + c]
-                    } else if c < nrf + nrs {
-                        -xs[k * nrs + (c - nrf)] * data[k][e]
-                    } else {
-                        -data[k][e]
-                    };
-                    // Relative weighting: scale the whole equation (both parts of the
-                    // complex sample) by 1/|data[k][e]| so every entry is identified to
-                    // its own accuracy.
-                    let v = v * wt[k][e];
-                    if imag {
-                        v.im
-                    } else {
-                        v.re
-                    }
-                });
-                let rmat = ae.qr().thin_R().to_owned();
-                let mut blk = vec![0.0f64; rblk * nu];
-                for i in 0..rblk {
-                    for j in 0..nu {
-                        blk[i * nu + j] = rmat[(nrf + i, nrf + j)];
-                    }
+            let ae = real_rows(n, ncol, |k, row| {
+                let (d, w) = (data[k][e], wt[k][e]);
+                for (v, &x) in row.iter_mut().zip(&xf[k * nrf..(k + 1) * nrf]) {
+                    *v = x * w;
                 }
-                blk
-            }
-        });
-        for (e, blk) in r22.iter().enumerate() {
-            for i in 0..rblk {
-                for j in 0..nu {
-                    rr[(e * rblk + i, j)] = blk[i * nu + j];
+                for (v, &x) in row[nrf..].iter_mut().zip(&xs[k * nrs..(k + 1) * nrs]) {
+                    *v = -x * d * w;
                 }
-            }
-        }
-        // Relaxation row (Re{Sigma_k sigma basis}*c + N*d_relax = N) forbids the trivial sigma==0.
-        for c in 0..nrs {
-            rr[(nf * rblk, c)] = (0..n).map(|k| xs[k * nrs + c].re).sum();
-        }
-        rr[(nf * rblk, nrs)] = n as f64;
-        let rhs = Mat::<f64>::from_fn(nf * rblk + 1, 1, |r, _| {
-            if r == nf * rblk {
-                n as f64
-            } else {
-                0.0
-            }
+                row[nrf + nrs] = -d * w;
+            });
+            let r = qr_triangle(&ae, 2 * n, ncol).expect("a 2n x ncol matrix");
+            (0..r22_rows)
+                .flat_map(|i| r[(nrf + i) * ncol + nrf..(nrf + i + 1) * ncol].to_vec())
+                .collect()
         });
-        let mut x = lstsq(&rr, &rhs);
-        let mut d = x[(nrs, 0)];
+        let mut rr: Vec<f64> = r22.concat();
+        rr.extend((0..nrs).map(|c| (0..n).map(|k| xs[k * nrs + c].re).sum::<f64>()));
+        rr.push(n as f64);
+        let m = nf * r22_rows;
+        let mut rhs = vec![0.0; m + 1];
+        rhs[m] = n as f64;
+        let Ok(mut x) = least_squares(&rr, m + 1, nu, &rhs, 1) else {
+            return;
+        };
+        let mut d = x[nrs];
         if d.abs() < self.relax_floor && nrs > 0 {
             d = if d < 0.0 {
                 -self.relax_floor
             } else {
                 self.relax_floor
             };
-            let m = nf * rblk;
-            let a = Mat::<f64>::from_fn(m, nrs, |r, c| rr[(r, c)]);
-            let b = Mat::<f64>::from_fn(m, 1, |r, _| -rr[(r, nrs)] * d);
-            x = lstsq(&a, &b);
+            let a: Vec<f64> = (0..m)
+                .flat_map(|r| rr[r * nu..r * nu + nrs].to_vec())
+                .collect();
+            let b: Vec<f64> = (0..m).map(|r| -rr[r * nu + nrs] * d).collect();
+            let Ok(fixed) = least_squares(&a, m, nrs, &b, 1) else {
+                return;
+            };
+            x = fixed;
         }
         let (npr, npc) = (self.pr.len(), self.pc.len());
-        self.sr = (0..npr).map(|i| x[(i, 0)]).collect();
+        self.sr = x[..npr].to_vec();
         self.sc = (0..npc)
-            .map(|i| C::new(x[(npr + i, 0)], x[(npr + npc + i, 0)]))
+            .map(|i| C::new(x[npr + i], x[npr + npc + i]))
             .collect();
         self.d_relax = d;
     }
 
-    /// New poles = zeros of sigma: eigenvalues of `A - b*r^T/d_relax` (real block form), split into
-    /// real and c.c.-pair representatives.
+    // https://github.com/milanofthe/vectfit/issues/6
     fn compute_poles(&mut self) {
+        let _s = rsprobe::scope!(DEBUG, "poles");
         let (nr, nc) = (self.pr.len(), self.pc.len());
         let dim = nr + 2 * nc;
         if dim == 0 {
             return;
         }
-        // If the sigma residues are out of sync with the pole set (compute_sigma bails on an
-        // under-determined sigma system after a pole was seeded/skimmed), sigma carries no relocation
-        // information: keep the CURRENT poles instead of indexing stale residues (crash).
         if self.sr.len() != nr || self.sc.len() != nc {
             return;
         }
-        let mut a = Mat::<f64>::zeros(dim, dim);
+        let mut a = vec![0.0f64; dim * dim];
         let mut b = vec![0.0f64; dim];
         for i in 0..nr {
-            a[(i, i)] = self.pr[i];
+            a[i * dim + i] = self.pr[i];
             b[i] = 1.0;
         }
-        for i in 0..nc {
+        for (i, pole) in self.pc.iter().enumerate() {
             let j = nr + 2 * i;
-            let (re, im) = (self.pc[i].re, self.pc[i].im);
-            a[(j, j)] = re;
-            a[(j + 1, j + 1)] = re;
-            a[(j, j + 1)] = im;
-            a[(j + 1, j)] = -im;
+            let (re, im) = (pole.re, pole.im);
+            a[j * dim + j] = re;
+            a[(j + 1) * dim + j + 1] = re;
+            a[j * dim + j + 1] = im;
+            a[(j + 1) * dim + j] = -im;
             b[j] = 2.0;
         }
         let mut r = vec![0.0f64; dim];
@@ -407,17 +324,13 @@ impl<'a> Vf<'a> {
         }
         for i in 0..dim {
             for k in 0..dim {
-                a[(i, k)] -= b[i] * r[k] / self.d_relax;
+                a[i * dim + k] -= b[i] * r[k] / self.d_relax;
             }
         }
-        // If the companion eigensolve fails (very ill-conditioned sigma), keep the CURRENT poles
-        // rather than collapsing the model to const+diff (empty pole set): the next iteration
-        // re-relocates from a valid set instead of silently degrading.
-        let eigs = match a.eigenvalues() {
-            Ok(e) if !e.is_empty() => e,
-            _ => return,
+        let Ok(eigs) = eigenvalues(&a, dim) else {
+            return;
         };
-        let itol = self.s.iter().map(|z| z.im.abs()).fold(0.0, f64::max) * 1e-9;
+        let itol = band_top(self.s) * REAL_EIGENVALUE_SHARE;
         let (mut pr, mut pc) = (Vec::new(), Vec::new());
         for p in eigs {
             if p.im.abs() <= itol {
@@ -439,52 +352,38 @@ impl<'a> Vf<'a> {
         }
     }
 
-    /// Fit the F residues (and const/diff) per entry, given the current poles. With absolute
-    /// weights the basis matrix is the SAME for every entry: factored once, every entry a column
-    /// of one right-hand side. With relative weights each entry has its own rows, factored per
-    /// entry.
     fn compute_residues(&mut self) {
+        let _s = rsprobe::scope!(DEBUG, "residues");
         let (nrf, ncd, n) = (self.nrf(), self.ncd(), self.s.len());
         let (nr, nc) = (self.pr.len(), self.pc.len());
         if 2 * n < nrf {
-            return; // under-determined (order capped elsewhere to avoid this)
+            return;
         }
         self.cache_x();
         let xf = &self.xf;
         let (data, wt) = (self.data, &self.wt);
         let (fit_const, fit_diff, fit_sqrt) = (self.fit_const, self.fit_diff, self.fit_sqrt);
-        let basis = |e: usize| {
-            Mat::<f64>::from_fn(2 * n, nrf, |r, c| {
-                let imag = r >= n;
-                let k = if imag { r - n } else { r };
-                let v = xf[k * nrf + c];
-                (if imag { v.im } else { v.re }) * wt[k][e]
-            })
+        let solve = |e0: usize, ne: usize| {
+            let basis = real_rows(n, nrf, |k, row| {
+                for (v, &x) in row.iter_mut().zip(&xf[k * nrf..(k + 1) * nrf]) {
+                    *v = x * wt[k][e0];
+                }
+            });
+            let rhs = real_rows(n, ne, |k, row| {
+                for (i, v) in row.iter_mut().enumerate() {
+                    *v = data[k][e0 + i] * wt[k][e0 + i];
+                }
+            });
+            least_squares(&basis, 2 * n, nrf, &rhs, ne).unwrap_or_else(|_| vec![f64::NAN; nrf * ne])
         };
-        let rhs = |e0: usize, ne: usize| {
-            Mat::<f64>::from_fn(2 * n, ne, |r, c| {
-                let imag = r >= n;
-                let k = if imag { r - n } else { r };
-                let d = data[k][e0 + c];
-                (if imag { d.im } else { d.re }) * wt[k][e0 + c]
-            })
-        };
-        // the solution columns, one per entry, in entry order
         let x: Vec<Vec<f64>> = if self.uniform {
-            let x = basis(0).col_piv_qr().solve_lstsq(&rhs(0, self.nf));
+            let x = solve(0, self.nf);
             (0..self.nf)
-                .map(|e| (0..nrf).map(|i| x[(i, e)]).collect())
+                .map(|e| (0..nrf).map(|i| x[i * self.nf + e]).collect())
                 .collect()
         } else {
-            // Relative weighting makes the basis entry-dependent (each row scaled by
-            // 1/|data[k][e]|), so factor per entry, independent solves, parallel over
-            // the entries (nf = p^2 on a multiport), collected in entry order
-            // (bit-identical to serial).
             let solves = Work::ns((self.nf * 4 * n * nrf * nrf) as f64 * QR_NS_PER_FLOP);
-            rspool::map::<Here, _>(self.nf, solves, |e| {
-                let x = basis(e).col_piv_qr().solve_lstsq(&rhs(e, 1));
-                (0..nrf).map(|i| x[(i, 0)]).collect()
-            })
+            rspool::map::<Here, _>(self.nf, solves, |e| solve(e, 1))
         };
         self.rr = Vec::with_capacity(self.nf);
         self.rc = Vec::with_capacity(self.nf);
@@ -505,7 +404,7 @@ impl<'a> Vf<'a> {
             }
             let mut sqt = C::new(0.0, 0.0);
             if fit_sqrt {
-                sqt = C::new(x[o], 0.0); // last poly slot
+                sqt = C::new(x[o], 0.0);
             }
             self.cst.push(cst);
             self.dif.push(dif);
@@ -520,10 +419,9 @@ impl<'a> Vf<'a> {
         }
     }
 
-    /// One relaxed-VF relocation sweep: identify sigma, move the poles to its zeros, reflect unstable
-    /// ones back into the left half-plane, refit the residues, repeated until `tol` or `max_steps`.
     fn relocate(&mut self, tol: f64, max_steps: usize) {
         for _ in 0..max_steps {
+            rsprobe::add!(DEBUG, "relocations", 1);
             self.compute_sigma();
             self.compute_poles();
             self.enforce_stability();
@@ -534,46 +432,39 @@ impl<'a> Vf<'a> {
         }
     }
 
-    /// Drop *spurious* poles: those whose isolated resonance carries negligible band-limited
-    /// energy relative to the mean (Grivet-Talocia/Bandinu skimming; scikit-rf `get_spurious`).
-    /// For pole `m` with per-entry residue `r`, `h_m,e(j*omega)=r/(j*omega-p)+r*/(j*omega-p*)` (a real pole omits
-    /// the conjugate term); its energy `||h_m,e||_2` is measured over the samples. A pole is skimmed
-    /// iff, for EVERY entry, its energy is below `gamma*mean`, i.e. it contributes to none of the
-    /// responses and only fits noise. Returns whether anything was removed (caller refits residues).
+    // https://github.com/milanofthe/vectfit/issues/6
     fn skim_spurious(&mut self, gamma: f64) -> bool {
         let (nr, nc) = (self.pr.len(), self.pc.len());
         if nr + nc == 0 {
             return false;
         }
-        // Residues out of sync with the pole set (compute_residues bailed on an
-        // under-determined system): no energies to rank, keep every pole.
         if self.rr.iter().any(|r| r.len() != nr) || self.rc.iter().any(|r| r.len() != nc) {
             return false;
         }
-        // Band energy e[pole][entry]; poles ordered [real..., cpx...].
         let npole = nr + nc;
-        let mut energy = vec![vec![0.0f64; self.nf]; npole];
-        for entry in 0..self.nf {
-            for i in 0..nr {
-                let (p, r) = (C::new(self.pr[i], 0.0), self.rr[entry][i]);
-                energy[i][entry] = self
-                    .s
-                    .iter()
-                    .map(|&z| (r / (z - p)).norm_sqr())
-                    .sum::<f64>()
-                    .sqrt();
-            }
-            for i in 0..nc {
-                let (p, r) = (self.pc[i], self.rc[entry][i]);
-                energy[nr + i][entry] = self
-                    .s
-                    .iter()
-                    .map(|&z| (r / (z - p) + r.conj() / (z - p.conj())).norm_sqr())
-                    .sum::<f64>()
-                    .sqrt();
-            }
-        }
-        // Per-entry mean over poles; a pole is spurious iff below gamma*mean for ALL entries.
+        let band_energy = |h: &dyn Fn(C) -> C| -> f64 {
+            self.s.iter().map(|&z| h(z).norm_sqr()).sum::<f64>().sqrt()
+        };
+        let real_energy = self.pr.iter().enumerate().map(|(i, &p)| {
+            let p = C::new(p, 0.0);
+            self.rr
+                .iter()
+                .map(|rr| {
+                    let r = rr[i];
+                    band_energy(&|z| r / (z - p))
+                })
+                .collect::<Vec<f64>>()
+        });
+        let pair_energy = self.pc.iter().enumerate().map(|(i, &p)| {
+            self.rc
+                .iter()
+                .map(|rc| {
+                    let r = rc[i];
+                    band_energy(&|z| r / (z - p) + r.conj() / (z - p.conj()))
+                })
+                .collect::<Vec<f64>>()
+        });
+        let energy: Vec<Vec<f64>> = real_energy.chain(pair_energy).collect();
         let mean: Vec<f64> = (0..self.nf)
             .map(|e| energy.iter().map(|row| row[e]).sum::<f64>() / npole as f64)
             .collect();
@@ -594,7 +485,6 @@ impl<'a> Vf<'a> {
         true
     }
 
-    /// Expand to all poles + per-entry residues (each c.c. pair -> the pole and its conjugate).
     fn model(&self) -> VfModel {
         let mut poles = self.pr.iter().map(|&p| C::new(p, 0.0)).collect::<Vec<_>>();
         for &p in &self.pc {
@@ -622,56 +512,39 @@ impl<'a> Vf<'a> {
         }
     }
 
-    /// Maximum weighted fit error over all samples/entries: each residual weighted by the same
-    /// `wt` the LS uses ([`weights`]), so the tolerance the greedy chases is a true relative
-    /// error on every entry with relative weights (not an absolute one dominated by the
-    /// largest-magnitude entry), an absolute one without.
-    fn err_max(&self) -> f64 {
-        let m = self.model();
-        let mut e = 0.0f64;
-        for (k, &s) in self.s.iter().enumerate() {
-            let got = m.eval(s);
-            for ent in 0..self.nf {
-                e = e.max((got[ent] - self.data[k][ent]).norm() * self.wt[k][ent]);
-            }
-        }
-        e
+    fn weighted_residuals<'m>(&'m self, m: &VfModel, k: usize) -> impl Iterator<Item = f64> + 'm {
+        m.eval(self.s[k])
+            .into_iter()
+            .zip(&self.data[k])
+            .zip(&self.wt[k])
+            .map(|((got, d), w)| (got - d).norm() * w)
     }
 
-    /// RMS weighted fit error over all samples/entries. Unlike the max, a single pole that nulls
-    /// one anchor's residual barely moves it, so the RMS has a clean elbow at the PHYSICAL pole
-    /// count, which is what stops the order growth before it fits noise. Relative weighting keeps
-    /// the elbow honest when the entries span a large magnitude range. Averaged over the entries
-    /// the response has (`norm_entries`): a compressed response is the same sum of squares over
-    /// fewer columns.
+    // https://github.com/milanofthe/vectfit/issues/6
+    fn err_max(&self) -> f64 {
+        let m = self.model();
+        (0..self.s.len())
+            .flat_map(|k| self.weighted_residuals(&m, k))
+            .fold(0.0f64, f64::max)
+    }
+
+    // https://github.com/milanofthe/vectfit/issues/6
     fn err_rms(&self) -> f64 {
         let m = self.model();
-        let mut s2 = 0.0f64;
-        for (k, &s) in self.s.iter().enumerate() {
-            let got = m.eval(s);
-            for ent in 0..self.nf {
-                let d = (got[ent] - self.data[k][ent]).norm() * self.wt[k][ent];
-                s2 += d * d;
-            }
-        }
+        let s2 = (0..self.s.len())
+            .flat_map(|k| self.weighted_residuals(&m, k))
+            .fold(0.0f64, |s2, d| s2 + d * d);
         (s2 / (self.s.len() * self.norm_entries) as f64).sqrt()
     }
 
-    /// Sample index of the largest (entry-summed) weighted residual: where a new pole should be
-    /// seeded (the worst-fit band, matching what the greedy is minimising).
-    /// `exclude` skips seed locations already tried this growth round, so a retry after a
-    /// non-improving addition explores the NEXT-worst band instead of re-seeding the same spot.
     fn worst_sample(&self, exclude: &[usize]) -> usize {
         let m = self.model();
         let mut best = (0usize, -1.0f64);
-        for (k, &s) in self.s.iter().enumerate() {
+        for k in 0..self.s.len() {
             if exclude.contains(&k) {
                 continue;
             }
-            let got = m.eval(s);
-            let e: f64 = (0..self.nf)
-                .map(|ent| (got[ent] - self.data[k][ent]).norm() * self.wt[k][ent])
-                .sum();
+            let e: f64 = self.weighted_residuals(&m, k).sum();
             if e > best.1 {
                 best = (k, e);
             }
@@ -680,35 +553,28 @@ impl<'a> Vf<'a> {
     }
 }
 
-/// The least-squares solution of `a x = b` by the column-pivoted QR; where `a` is rank deficient
-/// to the last bit (a sigma system of more poles than samples that are a rational function of fewer:
-/// its R has exact zero rows, and the QR solve divides by them), the minimum-norm one by the
-/// SVD, singular values below round-off left out.
-fn lstsq(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
-    let x = a.col_piv_qr().solve_lstsq(b);
-    if (0..x.nrows()).all(|i| (0..x.ncols()).all(|j| x[(i, j)].is_finite())) {
-        return x;
+fn real_rows(n: usize, width: usize, mut row: impl FnMut(usize, &mut [C])) -> Vec<f64> {
+    let mut out = vec![0.0; 2 * n * width];
+    let mut z = vec![C::new(0.0, 0.0); width];
+    for k in 0..n {
+        row(k, &mut z);
+        for (c, v) in z.iter().enumerate() {
+            out[k * width + c] = v.re;
+            out[(n + k) * width + c] = v.im;
+        }
     }
-    let Ok(svd) = a.thin_svd() else {
-        return x;
-    };
-    let (u, v) = (svd.U(), svd.V());
-    let sv: Vec<f64> = svd.S().column_vector().iter().copied().collect();
-    let cut = sv.first().copied().unwrap_or(0.0) * f64::EPSILON * a.nrows().max(a.ncols()) as f64;
-    Mat::from_fn(a.ncols(), b.ncols(), |i, j| {
-        (0..sv.len())
-            .filter(|&k| sv[k] > cut)
-            .map(|k| v[(i, k)] * (0..a.nrows()).map(|r| u[(r, k)] * b[(r, j)]).sum::<f64>() / sv[k])
-            .sum()
-    })
+    out
 }
 
-/// The damping of a starting pole as a share of its frequency: `-a + jb` with `a = b * this`
-/// (Gustavsen and Semlyen 1999, `a = b / 100` for complex starting poles); the real starting
-/// poles and the pairs seeded while the order grows take the same share.
-const START_DAMPING: f64 = 0.01;
+pub(crate) fn eigenvalues(a: &[f64], d: usize) -> Result<Vec<C>, RslabError> {
+    let a: Vec<C> = a.iter().map(|&v| C::new(v, 0.0)).collect();
+    Ok(Schur::new(&a, d)?.eigenvalues())
+}
 
-/// Even-spread, lightly-damped (left-half-plane) initial poles across the band.
+fn band_top(s: &[C]) -> f64 {
+    s.iter().map(|z| z.im.abs()).fold(0.0, f64::max)
+}
+
 fn spread_cpx(n: usize, wmax: f64) -> Vec<C> {
     (0..n)
         .map(|i| {
@@ -723,49 +589,41 @@ fn spread_real(n: usize, wmax: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Singular values of the stacked real and imaginary parts of a response (samples x entries)
-/// below this share of the largest are left out of its compression ([`compress`]): round-off,
-/// a few hundred epsilons.
-const COMPRESS_DROP: f64 = 1e-13;
-
-/// The response `data` (samples x entries) as the real combinations of its entries that span
-/// it: the thin SVD of its real and imaginary parts stacked (`[Re; Im] = U Sigma V^T`, real V, so
-/// every combination is the response of a real system again), the columns `U Sigma` above
-/// [`COMPRESS_DROP`] as complex samples. A least-squares fit with given poles leaves the same
-/// residual (the Frobenius norm over all samples and entries) on these as on `data`: its
-/// residual is `(I - P)*[Re; Im]`, and `[Re; Im] = (U Sigma) V^T` with orthonormal `V^T`. At most
-/// `2*samples` columns, however many entries.
+// https://github.com/milanofthe/vectfit/issues/6
 fn compress(data: &[Vec<C>]) -> Vec<Vec<C>> {
+    let _s = rsprobe::scope!(DEBUG, "compress");
     let (ns, nf) = (data.len(), data[0].len());
-    let a = Mat::<f64>::from_fn(2 * ns, nf, |r, e| {
-        if r < ns {
-            data[r][e].re
-        } else {
-            data[r - ns][e].im
-        }
-    });
-    let Ok(svd) = a.thin_svd() else {
+    let a: Vec<f64> = (0..2 * ns)
+        .flat_map(|r| (0..nf).map(move |e| (r, e)))
+        .map(|(r, e)| {
+            if r < ns {
+                data[r][e].re
+            } else {
+                data[r - ns][e].im
+            }
+        })
+        .collect();
+    let Ok(svd) = svd(&a, 2 * ns, nf) else {
         return data.to_vec();
     };
-    let sv: Vec<f64> = svd.S().column_vector().iter().copied().collect();
+    let sv = svd.s;
     let top = sv.first().copied().unwrap_or(0.0);
     let q = sv
         .iter()
         .filter(|&&x| x > COMPRESS_DROP * top)
         .count()
         .max(1);
-    let u = svd.U();
+    let r = sv.len();
+    let u = |i: usize, j: usize| svd.u[i * r + j];
     (0..ns)
         .map(|k| {
             (0..q)
-                .map(|j| C::new(u[(k, j)] * sv[j], u[(ns + k, j)] * sv[j]))
+                .map(|j| C::new(u(k, j) * sv[j], u(ns + k, j) * sv[j]))
                 .collect()
         })
         .collect()
 }
 
-/// The delays of `opts` per entry (zeros where it has none), and the samples with them taken out
-/// (`None` where every delay is zero): `exp(s*tau_e)*data_e`, the rational parts a fit models.
 fn without_delays(s: &[C], data: &[Vec<C>], opts: &Options) -> (Vec<f64>, Option<Vec<Vec<C>>>) {
     let nf = data[0].len();
     let delays = if opts.delays.is_empty() {
@@ -788,8 +646,6 @@ fn without_delays(s: &[C], data: &[Vec<C>], opts: &Options) -> (Vec<f64>, Option
     (delays, shifted)
 }
 
-/// Poles as [`VfModel::poles`] lists them split into the c.c. pair representatives (`Im > 0`)
-/// and the real poles, every one moved into the left half-plane.
 fn split_poles(poles: &[C]) -> (Vec<C>, Vec<f64>) {
     (
         poles
@@ -811,7 +667,6 @@ fn split_poles(poles: &[C]) -> (Vec<C>, Vec<f64>) {
 /// model). `None` where the samples do not determine them: two equations a sample, fewer than
 /// the poles, the constant and the optional terms.
 pub fn fit_residues(s: &[C], data: &[Vec<C>], poles: &[C], opts: &Options) -> Option<VfModel> {
-    super::pin_faer_sequential();
     let (delays, shifted) = without_delays(s, data, opts);
     let data = shifted.as_deref().unwrap_or(data);
     let (pc, pr) = split_poles(poles);
@@ -831,7 +686,6 @@ pub fn fit_residues(s: &[C], data: &[Vec<C>], poles: &[C], opts: &Options) -> Op
 /// counts; `tol`/`max_steps` the relocation convergence target. The order is whatever the poles
 /// relocate to (a c.c. pair may split into two reals or vice-versa), NOT trimmed here. The
 /// fixed-order primitive `fit_auto` builds on, part of the public surface, exercised by the tests.
-#[allow(dead_code)]
 pub fn fit(
     s: &[C],
     data: &[Vec<C>],
@@ -840,8 +694,7 @@ pub fn fit(
     tol: f64,
     max_steps: usize,
 ) -> VfModel {
-    super::pin_faer_sequential();
-    let wmax = s.iter().map(|z| z.im.abs()).fold(0.0, f64::max).max(1e-12);
+    let wmax = band_top(s).max(BAND_TOP_FLOOR);
     let mut vf = Vf::new(
         s,
         data,
@@ -903,37 +756,24 @@ pub fn fit_auto_opts(
     max_poles: usize,
     opts: &Options,
 ) -> VfModel {
-    super::pin_faer_sequential();
+    let _s = rsprobe::scope!("vector fit");
     let ns = s.len();
     let nf = data[0].len();
     let (delays, shifted) = without_delays(s, data, opts);
     let data = shifted.as_deref().unwrap_or(data);
-    // the response the poles are identified on
     let compressed: Option<Vec<Vec<C>>> = (!opts.relative && nf > 2 * ns).then(|| compress(data));
     let ident: &[Vec<C>] = compressed.as_deref().unwrap_or(data);
     let nq = ident[0].len();
-    let wmax = s.iter().map(|z| z.im.abs()).fold(0.0, f64::max).max(1e-12);
-    // the lowest sample above DC: the start's real pole and the floor of a seeded pair, so a
-    // pole near DC (a port grounded through a stub, `1/(R + sL)` in Y) is in reach
+    let wmax = band_top(s).max(BAND_TOP_FLOOR);
+    // https://github.com/milanofthe/vectfit/issues/6
     let wlo = s
         .iter()
         .map(|z| z.im.abs())
         .filter(|&w| w > 0.0)
         .fold(wmax, f64::min);
-    // Common-pole sigma identification is over-determined only for nc <= (2*ns*nf - 3nf - 1)/(2(nf+1)).
     let nc_lim = (2 * ns * nq).saturating_sub(3 * nq + 1) / (2 * (nq + 1));
     let max_cpx = (max_poles / 2).min(nc_lim);
-    // The starting order: the given poles where the order may take them, else one c.c. pair
-    // spread over the band and one real pole at the lowest sample, fewer where `max_poles` or the
-    // samples allow fewer (the residue LS of an entry needs as many equations, two a sample, as
-    // unknowns: the poles, the constant and the optional terms). A spread start takes at least a
-    // pair for every turn of the phase over the samples ([`phase_turns`]): fewer fit no response
-    // that turns that often, and grown one pair at a time from fewer, no single pair lowers the
-    // error of a model that explains nothing yet, so the growth stops on that plateau (a patch
-    // array's feed, nine turns over its band, stopped at three poles). Given poles are kept as
-    // they are: they come from a fit of the response, and a pair added to them unsettles a pole
-    // set that already meets it (a filter's model then alternated between two sets of its order
-    // from fit to fit); a plateau they start on is left by the doubling below.
+    // https://github.com/milanofthe/vectfit/issues/6
     let ncd = 1 + opts.proportional as usize + opts.sqrt as usize;
     let room = max_poles.min((2 * ns).saturating_sub(ncd));
     let (pc0, pr0) = if !opts.start.is_empty() && opts.start.len() <= room {
@@ -954,9 +794,6 @@ pub fn fit_auto_opts(
         (spread_cpx(n_cpx, wmax), vec![-wlo; n_real0])
     };
 
-    // the error the order is grown on: the rms, or the largest error over the response itself
-    // (the residues of every entry fitted with the poles where they were identified on the
-    // compressed response)
     let score = |vf: &Vf| -> f64 {
         if !opts.max_error {
             return vf.err_rms();
@@ -970,8 +807,6 @@ pub fn fit_auto_opts(
         full.compute_residues();
         full.err_max()
     };
-    // a fit from the poles `pc`, `pr`: relocated, then skimmed, guarded like the skim in the
-    // growth (see there)
     let start_at = |pc: Vec<C>, pr: Vec<f64>| -> Vf {
         let mut vf = Vf::new(s, ident, pc, pr, opts.relative);
         vf.norm_entries = nf;
@@ -996,18 +831,14 @@ pub fn fit_auto_opts(
     let mut best = vf.model();
     let mut best_poles = (vf.pr.clone(), vf.pc.clone());
     let mut best_err = score(&vf);
-    crate::vflog!(
-        "[vf] start: {ns} samples x {nf} entries ({nq} identified), cpx={} real={} err={:.2e} (tol={tol:.0e}, max_cpx={max_cpx})",
+    rsprobe::debug!(
+        "start: {ns} samples x {nf} entries ({nq} identified), cpx={} real={} err={:.2e} (tol={tol:.0e}, max_cpx={max_cpx})",
         vf.pc.len(),
         vf.pr.len(),
         best_err
     );
 
-    // Growth patience: a single non-improving addition is NOT proof the order is
-    // exhausted: multi-resonance data routinely plateaus while growing through an
-    // intermediate order (the added pair lands on one resonance, the RMS is still
-    // dominated by the next unseen one). Allow up to `patience` consecutive misses,
-    // seeding each retry at the next-worst band, before declaring parsimony.
+    // https://github.com/milanofthe/vectfit/issues/6
     let mut tried: Vec<usize> = Vec::new();
     let mut misses = 0usize;
     loop {
@@ -1016,29 +847,15 @@ pub fn fit_auto_opts(
             && best_err >= tol
             && misses < opts.patience
         {
-            // A further c.c. pair must keep BOTH least-squares stages over-determined
-            // (per-entry F residues: 2*ns > nrf; sigma additionally needs its shared block):
-            // otherwise compute_residues/compute_sigma bail and the model cannot improve.
-            // nr can grow during relocation (c.c. pairs splitting into real poles), so this
-            // is checked per iteration, not folded into max_cpx up front.
             if 2 * ns <= vf.nrf() + 2 {
                 break;
             }
-            // Seed a new c.c. pair at the worst-error band (skipping spots already tried
-            // this round) and re-relocate the whole set.
             let k = vf.worst_sample(&tried);
             tried.push(k);
             let w = s[k].im.abs().max(wlo);
             vf.pc.push(C::new(-w * START_DAMPING, w));
             vf.compute_residues();
             vf.relocate(tol, opts.relocations);
-            // Guarded skim: the energy criterion compares against the MEAN pole energy,
-            // which resonance-dominated responses inflate: a freshly seeded pair then
-            // reads as "spurious" before it can specialise, and the order can never grow
-            // (measured: every added pair was skimmed right back, three misses, stall at
-            // 7 poles / rms 1.5e-2). A genuinely spurious pole contributes nothing, so
-            // removing it leaves the RMS unchanged: accept a skim only on that evidence,
-            // and roll it back when the RMS degrades (the pole was load-bearing).
             let n_before = vf.pr.len() + vf.pc.len();
             let pre_err = score(&vf);
             let (pr_bak, pc_bak) = (vf.pr.clone(), vf.pc.clone());
@@ -1050,12 +867,12 @@ pub fn fit_auto_opts(
                     vf.pr = pr_bak;
                     vf.pc = pc_bak;
                     vf.compute_residues();
-                    crate::vflog!(
-                    "[vf]   skim rejected ({n_before} -> {n_after} poles would cost err {pre_err:.2e} -> {post_err:.2e})"
+                    rsprobe::debug!(
+                    "skim rejected ({n_before} -> {n_after} poles would cost err {pre_err:.2e} -> {post_err:.2e})"
                 );
                 } else {
-                    crate::vflog!(
-                        "[vf]   skim: {} -> {} poles (err {pre_err:.2e} -> {post_err:.2e})",
+                    rsprobe::debug!(
+                        "skim: {} -> {} poles (err {pre_err:.2e} -> {post_err:.2e})",
                         n_before,
                         vf.pr.len() + vf.pc.len()
                     );
@@ -1063,8 +880,8 @@ pub fn fit_auto_opts(
             }
             let e = score(&vf);
             if e < best_err {
-                crate::vflog!(
-                    "[vf]   +pair@w={w:.3}: cpx={} real={} err={e:.2e} (improved)",
+                rsprobe::debug!(
+                    "+pair@w={w:.3}: cpx={} real={} err={e:.2e} (improved)",
                     vf.pc.len(),
                     vf.pr.len()
                 );
@@ -1075,26 +892,22 @@ pub fn fit_auto_opts(
                 tried.clear();
             } else {
                 misses += 1;
-                crate::vflog!(
-                "[vf]   +pair@w={w:.3}: cpx={} real={} err={e:.2e} (miss {misses}/{}, best {best_err:.2e})",
+                rsprobe::debug!(
+                "+pair@w={w:.3}: cpx={} real={} err={e:.2e} (miss {misses}/{}, best {best_err:.2e})",
                 vf.pc.len(),
                 vf.pr.len(),
                 opts.patience
             );
             }
         }
-        // The growth stalled short of the target: a fit at twice the order of the best, its pairs
-        // spread over the band, before the order is declared exhausted. On a plateau where the model
-        // misses by about the response itself no single added pair lowers the error, many at once
-        // can; where they do not either, the best stays.
         let n2 = 2 * best_poles.1.len().max(1);
         if best_err < tol || n2 > max_cpx || best_poles.0.len() + 2 * n2 > room {
             break;
         }
         let wide = start_at(spread_cpx(n2, wmax), best_poles.0.clone());
         let e = score(&wide);
-        crate::vflog!(
-            "[vf]   doubled: cpx={} real={} err={e:.2e} (best {best_err:.2e})",
+        rsprobe::debug!(
+            "doubled: cpx={} real={} err={e:.2e} (best {best_err:.2e})",
             wide.pc.len(),
             wide.pr.len()
         );
@@ -1109,7 +922,6 @@ pub fn fit_auto_opts(
         tried.clear();
     }
     if compressed.is_some() {
-        // the residues of every entry with the poles identified on the compressed response
         let (pr, pc) = best_poles;
         let mut full = Vf::new(s, data, pc, pr, opts.relative);
         full.fit_diff = opts.proportional;
@@ -1117,7 +929,7 @@ pub fn fit_auto_opts(
         full.compute_residues();
         best = full.model();
     }
-    crate::vflog!("[vf] done: {} poles, err={best_err:.2e}", best.poles.len());
+    rsprobe::debug!("done: {} poles, err={best_err:.2e}", best.poles.len());
     best.delay = delays;
     best
 }
@@ -1125,8 +937,8 @@ pub fn fit_auto_opts(
 #[cfg(test)]
 mod par_tests {
     use super::*;
+    use crate::constants::TEST_MAX_ERROR_TOL;
 
-    /// Synthetic multiport response: nf entries sharing npoles c.c. pairs.
     fn synth(ns: usize, nf: usize, npole: usize) -> (Vec<C>, Vec<Vec<C>>) {
         let s: Vec<C> = (0..ns)
             .map(|i| C::new(0.0, 0.02 + 3.0 * i as f64 / (ns - 1) as f64))
@@ -1155,9 +967,6 @@ mod par_tests {
         (s, data)
     }
 
-    /// The parallel per-entry LS stages must be bit-identical across pool sizes
-    /// (disjoint outputs, fixed assembly order): the crate-wide determinism
-    /// contract extends to the vector fit.
     #[test]
     fn fit_is_bit_identical_across_thread_counts() {
         let (s, data) = synth(120, 16, 6);
@@ -1172,13 +981,7 @@ mod par_tests {
         assert_eq!(a.dif, b.dif);
     }
 
-    /// The many-port compression: a response of more entries than real equations a sample
-    /// (absolute weights) is fitted on its compressed form to the accuracy of the full fit, and
-    /// a warm start from the poles of that fit keeps that accuracy with no more poles.
-    /// A response whose phase turns nine times over the band (an all-pass of nine resonances, of
-    /// the kind of a long feed line): grown one pair at a time from one pair, every added pair
-    /// left the error at the size of the response and the growth stopped at three poles; the
-    /// start of a pair a turn fits it exactly.
+    // https://github.com/milanofthe/vectfit/issues/6
     #[test]
     fn a_response_that_turns_many_times_is_fitted() {
         let s: Vec<C> = (0..200)
@@ -1202,13 +1005,17 @@ mod par_tests {
             max_error: true,
             ..Options::default()
         };
-        let m = fit_auto_opts(&s, &data, 1e-6, 60, &opts);
+        let m = fit_auto_opts(&s, &data, TEST_MAX_ERROR_TOL, 60, &opts);
         let err = s
             .iter()
             .zip(&data)
             .map(|(&z, row)| (m.eval(z)[0] - row[0]).norm())
             .fold(0.0, f64::max);
-        assert!(err < 1e-6, "error {err:e} with {} poles", m.order());
+        assert!(
+            err < TEST_MAX_ERROR_TOL,
+            "error {err:e} with {} poles",
+            m.order()
+        );
     }
 
     #[test]
@@ -1258,19 +1065,40 @@ mod par_tests {
         }
     }
 
-    /// Timing probe for the multiport fit (release gate; run explicitly):
-    /// `cargo test --release fit_multiport_timing -- --ignored --nocapture`
     #[test]
-    #[ignore = "timing probe, run in --release"]
+    #[ignore = "timing probe: cargo test --release fit_multiport_timing -- --ignored --nocapture"]
     fn fit_multiport_timing() {
-        let (s, data) = synth(300, 196, 10); // 14-port worth of entries
+        let ports = 14;
+        let (s, data) = synth(300, ports * ports, 10);
         for threads in [1usize, 8] {
             let workers = std::sync::Arc::new(rspool::Workers::new(threads).unwrap());
-            let t = std::time::Instant::now();
-            let m = rspool::install(workers, || fit_auto(&s, &data, 1e-6, 24));
+            let ctx = rsprobe::Context::builder()
+                .threshold(rsprobe::Level::DEBUG)
+                .build();
+            let m = {
+                let _on = ctx.enter();
+                rspool::install(workers, || fit_auto(&s, &data, 1e-6, 24))
+            };
+            let record = ctx.record();
+            let get = |path: &[&str], measure: &str| {
+                record
+                    .find(path)
+                    .map_or(0, |n| record.nodes[n as usize].get(measure))
+            };
+            let phase = |name: &str| {
+                format!(
+                    "{name} {:.0} ms in {} calls",
+                    get(&["vector fit", name], "wall") as f64 * 1e-6,
+                    get(&["vector fit", name], "calls")
+                )
+            };
             eprintln!(
-                "threads={threads}: {:?} ({} poles)",
-                t.elapsed(),
+                "threads={threads}: {:.0} ms, {} relocations, {}, {}, {} ({} poles)",
+                get(&["vector fit"], "wall") as f64 * 1e-6,
+                get(&["vector fit"], "relocations"),
+                phase("sigma"),
+                phase("poles"),
+                phase("residues"),
                 m.poles.len()
             );
         }
@@ -1281,7 +1109,6 @@ mod par_tests {
 mod sqrt_tests {
     use super::*;
 
-    /// Rational part + a sqrt(s) skin term, like a lossy-metal wide-band response.
     fn synth_skin(ns: usize, nf: usize, c_sqrt: f64) -> (Vec<C>, Vec<Vec<C>>) {
         let s: Vec<C> = (0..ns)
             .map(|i| C::new(0.0, 0.02 + 1.0 * i as f64 / (ns - 1) as f64))
@@ -1304,8 +1131,6 @@ mod sqrt_tests {
         (s, data)
     }
 
-    /// The rational-only fit floors on sqrt(f) content; the sqrt(s) basis term removes
-    /// the floor and recovers the coefficient.
     #[test]
     fn sqrt_term_removes_the_rational_floor() {
         let (s, data) = synth_skin(160, 2, 0.05);
@@ -1330,29 +1155,22 @@ mod sqrt_tests {
             e_sqrt < e_rat / 100.0,
             "sqrt basis must beat the rational floor by >100x: rational {e_rat:.2e}, sqrt {e_sqrt:.2e}"
         );
-        // Recovered coefficients match the synthesised ones (real, per entry).
-        for e in 0..2 {
+        for (e, sqt) in with_sqrt.sqt.iter().enumerate() {
             let want = 0.05 * (1.0 + e as f64);
             assert!(
-                (with_sqrt.sqt[e].re - want).abs() < 1e-6,
+                (sqt.re - want).abs() < 1e-6,
                 "entry {e}: sqt {} vs {want}",
-                with_sqrt.sqt[e].re
+                sqt.re
             );
         }
     }
 
-    /// Without sqrt(f) content the extra column is driven to ~zero: enabling the
-    /// term is harmless on clean rational data.
     #[test]
     fn sqrt_term_is_inert_on_rational_data() {
         let (s, data) = synth_skin(160, 2, 0.0);
         let m = fit_auto_with(&s, &data, 1e-9, 20, true);
-        for e in 0..2 {
-            assert!(
-                m.sqt[e].norm() < 1e-6,
-                "entry {e}: spurious sqt {}",
-                m.sqt[e].norm()
-            );
+        for (e, sqt) in m.sqt.iter().enumerate() {
+            assert!(sqt.norm() < 1e-6, "entry {e}: spurious sqt {}", sqt.norm());
         }
     }
 }

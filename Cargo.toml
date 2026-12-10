@@ -11,6 +11,14 @@ categories = ["science", "mathematics"]
 
 [dependencies]
 num-complex = "0.4"
-faer = "0.24"
-# The workers a caller lends, and how wide a section runs on them.
-rspool = { git = "https://github.com/milanofthe/rspool", rev = "55a412a" }
+# The dense QR, least squares, SVD and Schur form of the fit.
+rslab = { git = "https://github.com/milanofthe/rslab", rev = "9b48ca6d" }
+# The workers a caller lends, and how wide a section runs on them; the revision rslab pins.
+rspool = { git = "https://github.com/milanofthe/rspool", rev = "a7fa824" }
+# The scopes, measures and events of the fit phases; the revision rslab pins.
+rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "581b769" }
+
+[dev-dependencies]
+# The tests that read a record or show events.
+rsprobe = { git = "https://github.com/milanofthe/rsprobe", rev = "581b769", features = ["on"] }
+
