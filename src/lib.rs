@@ -19,6 +19,7 @@ use num_complex::Complex;
 
 pub type C = Complex<f64>;
 
+mod constants;
 mod delay;
 mod engine;
 pub mod export;
@@ -28,7 +29,7 @@ pub mod ratmodel;
 
 pub use delay::{phase_slope, phase_turns};
 pub use engine::fit as fit_order;
-pub use engine::{fit_auto, fit_auto_opts, fit_auto_with, fit_residues, Options}; // production entry points; return `model::VfModel`
+pub use engine::{fit_auto, fit_auto_opts, fit_auto_with, fit_residues, Options};
 pub use model::VfModel;
 
 #[cfg(test)]
@@ -36,7 +37,6 @@ mod tests {
     use super::engine::fit;
     use super::*;
 
-    /// Recovers a known stable set-valued rational (shared poles) to high accuracy.
     #[test]
     fn vf_recovers_known_rational() {
         let p = [C::new(-0.05, 0.7), C::new(-0.2, 2.3)];
@@ -74,9 +74,6 @@ mod tests {
         assert!(m.n_support() <= 5, "VF order {}", m.n_support());
     }
 
-    /// `fit_auto` recovers a known shared-pole set-valued response and stays parsimonious: it
-    /// grows the order only until the error elbow and skims spurious poles, so it does not
-    /// over-fit into extra (noise-fitting) poles.
     #[test]
     fn fit_auto_recovers_setvalued_and_is_parsimonious() {
         let p = [C::new(-0.05, 0.7), C::new(-0.05, -0.7)];
@@ -109,8 +106,6 @@ mod tests {
         );
     }
 
-    /// A handful of samples (the first solves of a sweep, DC among them): the order stays below
-    /// the sample count, a sample alone gives the constant through it.
     #[test]
     fn few_samples_give_a_model_of_fewer_poles() {
         let opts = Options {

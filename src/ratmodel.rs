@@ -8,10 +8,12 @@
 //! Verilog-A exporter can emit physical-time `ddt` state equations without a hidden scaling.
 //!
 //! Physical mapping from the normalised fit (`K = 2*pi*fmax`, `s_n = s/K`):
-//! `p_phys = K*p_n`, `R_phys = K*R_n`, `D_phys = D_n`, `E_phys = E_n/K`.
+//! `p_phys = K*p_n`, `R_phys = K*R_n`, `D_phys = D_n`, `E_phys = E_n/K`, and for the sqrt(s)
+//! term, with `sqrt(s) = sqrt(K)*sqrt(s_n)`, `sq_phys = sq_n/sqrt(K)`.
 
 use std::f64::consts::TAU;
 
+use super::constants::REAL_POLE_SHARE;
 use super::model::VfModel;
 use super::C;
 
@@ -135,6 +137,7 @@ impl RationalModel {
     /// `fmax_hz` are the fitted band; the fit samples (`fit_freqs`/`fit_data`, physical) are stored.
     /// Build from a raw engine [`VfModel`](crate::VfModel) plus the fit context:
     /// the bridge an embedding solver (e.g. a ROM frequency sweep) uses.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_vf(
         vf: &VfModel,
         fmin_hz: f64,
@@ -149,12 +152,10 @@ impl RationalModel {
             vf.delay.iter().all(|&t| t == 0.0),
             "a fit with delays has no rational admittance form"
         );
-        let k = TAU * fmax_hz; // normalisation constant s_n = s / K
+        let k = TAU * fmax_hz;
         let p2 = n_ports * n_ports;
-        // Split the expanded pole set into real poles and c.c.-pair representatives (Im > 0).
-        // `VfModel::model` emits reals first, then (p, conj(p)) pairs, with residues aligned.
         let poles = &vf.poles;
-        let eps = poles.iter().map(|p| p.norm()).fold(0.0, f64::max) * 1e-12;
+        let eps = poles.iter().map(|p| p.norm()).fold(0.0, f64::max) * REAL_POLE_SHARE;
         let real_idx: Vec<usize> = (0..poles.len())
             .filter(|&i| poles[i].im.abs() <= eps)
             .collect();
@@ -175,7 +176,6 @@ impl RationalModel {
         }
         let d: Vec<f64> = (0..p2).map(|e| vf.cst[e].re).collect();
         let e_prop: Vec<f64> = (0..p2).map(|e| vf.dif[e].re / k).collect();
-        // sqrt(s) = sqrt(K*s_n) = sqrt(K)*sqrt(s_n) => physical coefficient = normalised / sqrt(K).
         let sq: Vec<f64> = (0..p2).map(|e| vf.sqt[e].re / k.sqrt()).collect();
 
         let mut m = RationalModel {
@@ -215,20 +215,9 @@ pub fn fit(
     port_names: Vec<String>,
     z0: Vec<f64>,
 ) -> RationalModel {
-    let fmax = freqs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let fmin = freqs.iter().cloned().fold(f64::INFINITY, f64::min);
-    let s: Vec<C> = freqs.iter().map(|&f| C::new(0.0, f / fmax)).collect();
-    let vf = super::fit_auto(&s, data, tol, max_poles);
-    RationalModel::from_vf(
-        &vf,
-        fmin,
-        fmax,
-        n_ports,
-        port_names,
-        z0,
-        freqs.to_vec(),
-        data.to_vec(),
-    )
+    fit_physical(freqs, data, n_ports, port_names, z0, |s| {
+        super::fit_auto(s, data, tol, max_poles)
+    })
 }
 
 /// Fit with a **fixed** initial order (`n_cpx` complex-conjugate pairs + `n_real` real poles), no
@@ -237,6 +226,7 @@ pub fn fit(
 /// COMMON order: the prerequisite for a determined, spare-DOF-free common-basis conversion (a
 /// mixed-order set, as `fit_auto`'s parsimony can produce across anchors, makes the parametric
 /// coefficient interpolation non-unique and non-smooth). Used by the parametric fit.
+#[allow(clippy::too_many_arguments)]
 pub fn fit_fixed(
     freqs: &[f64],
     data: &[Vec<C>],
@@ -247,10 +237,23 @@ pub fn fit_fixed(
     port_names: Vec<String>,
     z0: Vec<f64>,
 ) -> RationalModel {
+    fit_physical(freqs, data, n_ports, port_names, z0, |s| {
+        super::fit_order(s, data, n_cpx, n_real, tol, 12)
+    })
+}
+
+fn fit_physical(
+    freqs: &[f64],
+    data: &[Vec<C>],
+    n_ports: usize,
+    port_names: Vec<String>,
+    z0: Vec<f64>,
+    fit_normalised: impl FnOnce(&[C]) -> VfModel,
+) -> RationalModel {
     let fmax = freqs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let fmin = freqs.iter().cloned().fold(f64::INFINITY, f64::min);
     let s: Vec<C> = freqs.iter().map(|&f| C::new(0.0, f / fmax)).collect();
-    let vf = super::fit_order(&s, data, n_cpx, n_real, tol, 12);
+    let vf = fit_normalised(&s);
     RationalModel::from_vf(
         &vf,
         fmin,

@@ -1,0 +1,55 @@
+library = ["src/**"]
+public = [
+    "src/lib.rs",
+    "src/delay.rs",
+    "src/engine.rs",
+    "src/export.rs",
+    "src/model.rs",
+    "src/passivity.rs",
+    "src/ratmodel.rs",
+]
+
+[[reported]]
+check = "test-bound"
+match = '^src/delay\.rs: .*assert!\(\(d\[0\] - tau\)\.abs\(\) < 1e-9'
+reason = "The delay is estimated from an exactly linear phase, so its error is round-off far below 1e-9, and no analysis fixes the bound at this value."
+
+[[reported]]
+check = "test-bound"
+match = '^src/delay\.rs: .*assert!\(\(m\.eval\(\*z\)\[0\] - row\[0\]\)\.norm\(\) < 1e-8\)'
+reason = "Where the fit meets its tolerance 1e-9 on the rms error, the largest error over the 40 samples is at most 6.3e-9, so the bound 1e-8 is looser than the derived one and is kept at its value."
+
+[[reported]]
+check = "test-bound"
+match = '^src/engine\.rs: .*(assert!\(err < 1e-6, "compressed fit error|\(a - b\)\.norm\(\) < 1e-6,)'
+reason = "Where the fit meets its tolerance 1e-9 on the rms error, the largest error over 30 samples and 100 entries is at most 5.5e-8, so the bound 1e-6 is looser than the derived one and is kept at its value."
+
+[[reported]]
+check = "test-bound"
+match = '^src/engine\.rs: .*e_sqrt < 1e-7,'
+reason = "Where the fit meets its relative tolerance 1e-9 on the rms error and the weight floors do not act, the largest relative error over 160 samples and 2 entries is at most 1.8e-8, so the bound 1e-7 is looser than the derived one and is kept at its value."
+
+[[reported]]
+check = "test-bound"
+match = '^src/engine\.rs: .*(\(with_sqrt\.sqt\[e\]\.re - want\)\.abs\(\) < 1e-6,|m\.sqt\[e\]\.norm\(\) < 1e-6,)'
+reason = "The error of a recovered sqrt(s) coefficient depends on the conditioning of its column against the rational basis, which no analysis states, so the bound 1e-6 is not derived."
+
+[[reported]]
+check = "test-bound"
+match = '^src/lib\.rs: .*assert!\(maxerr < 1e-4, "VF recovery error'
+reason = "The fit tolerance 1e-6 bounds the largest relative error only where the relocation converges within its 8 steps, and the test asserts the absolute error, so the bound 1e-4 does not follow from it."
+
+[[reported]]
+check = "test-bound"
+match = '^src/lib\.rs: .*assert!\(maxerr < 1e-3, "set-valued recovery error'
+reason = "The fit tolerance 1e-3 bounds the rms of the relative errors, while the test asserts the largest absolute error against the same number, so the bound does not follow from the tolerance."
+
+[[reported]]
+check = "test-bound"
+match = '^src/lib\.rs: .*assert!\(\(m\.eval\(s\[0\]\)\[0\] - data\[0\]\[0\]\)\.norm\(\) < 1e-12\)'
+reason = "A model of one sample reproduces it up to round-off of order 1e-16, and no analysis fixes the bound at 1e-12."
+
+[[reported]]
+check = "test-bound"
+match = '^src/passivity\.rs: .*(\(lam - want_lam\)\.abs\(\) < 1e-9,|\(nrm - 1\.0\)\.abs\(\) < 1e-9|\(ax - lam \* x\[i\]\)\.abs\(\) < 1e-7)'
+reason = "The closed form and the Schur form give the eigenvalue and the unit norm to round-off of order 1e-15 on these matrices of order one, and the residual after 8 steps of inverse iteration has no stated bound, so the bounds 1e-9 and 1e-7 are not derived."

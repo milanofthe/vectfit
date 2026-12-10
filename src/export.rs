@@ -1,5 +1,5 @@
 //! Deterministic **Verilog-A** code generation for a fitted [`RationalModel`] admittance
-//! macromodel, targeting an AD-friendly grammar subset (the one the SANE analog engine
+//! macromodel, targeting an AD-friendly grammar subset (the one a consumer's analog engine
 //! lowers): no `$table_model`, no mid-range conditionals, only `ddt` + constant-coefficient
 //! linear contributions (so the whole device is trivially smooth for gradient/Hessian AD).
 //!
@@ -9,7 +9,7 @@
 //! `K = 2*pi*fmax` so the internal node voltages are `O(1)` (well-conditioned for the analog solver)
 //! while `ddt` stays physical. Port currents `I(p_i, gnd) <+ Sigma ...` realise the admittance directly
 //! (natural for MNA). An explicit `gnd` terminal is emitted because a Verilog-A module references
-//! only its own terminals (SANE requirement), not the netlist global reference.
+//! only its own terminals (a requirement of that consumer), not the netlist global reference.
 //!
 //! Output is deterministic given the same model + date: stable node ordering and fixed-precision
 //! float formatting, so a byte-for-byte diff detects any model change.
@@ -17,18 +17,15 @@
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
+use crate::constants::{SQRT_TERM_SIGNIFICANT, TINY};
 use crate::passivity::{self, PassivityReport};
 use crate::ratmodel::RationalModel;
 
-/// Fixed-precision, sign-normalised float literal (no `-0`, 12 significant digits): the basis of
-/// the deterministic, byte-stable output.
 fn f(x: f64) -> String {
-    let x = if x == 0.0 { 0.0 } else { x }; // normalise -0.0 -> 0.0
+    let x = if x == 0.0 { 0.0 } else { x };
     format!("{:.12e}", x)
 }
 
-/// A valid Verilog-A identifier from an arbitrary string: keep `[A-Za-z0-9_]`, prefix `n_` if it
-/// does not start with a letter, fall back to `fallback` if empty.
 fn ident(s: &str, fallback: &str) -> String {
     let mut out: String = s
         .chars()
@@ -97,18 +94,16 @@ pub fn export_verilog_a(
             sqrt_term: false,
         });
     }
-    // A sqrt(s) branch term has no exact ddt-only realisation. "Significant" is
-    // judged against the model's own scale at the top of the fitted band,
-    // where sqrt(f) is largest.
+    // https://github.com/milanofthe/vectfit/issues/7
     if !force {
         let wtop = TAU * model.fmax;
         let scale = model
             .d
             .iter()
             .zip(&model.sq)
-            .map(|(&d, &sq)| (sq.abs() * wtop.sqrt()) / d.abs().max(1e-300))
+            .map(|(&d, &sq)| (sq.abs() * wtop.sqrt()) / d.abs().max(TINY))
             .fold(0.0f64, f64::max);
-        let has_sqrt = model.sq.iter().any(|&v| v != 0.0) && scale > 1e-9;
+        let has_sqrt = model.sq.iter().any(|&v| v != 0.0) && scale > SQRT_TERM_SIGNIFICANT;
         if has_sqrt {
             return Err(ExportError {
                 fit_error: model.fit_error,
@@ -121,7 +116,7 @@ pub fn export_verilog_a(
     Ok(render(model, name, date, threshold, &pass))
 }
 
-/// The pure, deterministic string builder (no I/O, no clock): the unit-test seam.
+// https://github.com/milanofthe/vectfit/issues/7
 fn render(
     model: &RationalModel,
     name: &str,
@@ -135,12 +130,10 @@ fn render(
     let nr = model.real_poles.len();
     let nc = model.cpx_poles.len();
 
-    // Port terminal identifiers p0..p{p-1} (positional; real names live in the header/metadata).
     let port = |i: usize| format!("p{i}");
     let v = |node: &str| format!("V({node} , gnd)");
 
     let mut s = String::new();
-    // -- provenance header ----------------------------------------------------
     let _ = writeln!(
         s,
         "// ============================================================================"
@@ -186,7 +179,6 @@ fn render(
         s,
         "// ============================================================================"
     );
-    // -- machine-readable metadata (fixed grammar) -----------------
     let _ = writeln!(s, "// >>> VECTFIT-META");
     let meta = [
         ("schema".to_string(), "1".to_string()),
@@ -219,7 +211,6 @@ fn render(
     let _ = writeln!(s, "`include \"disciplines.vams\"");
     let _ = writeln!(s);
 
-    // -- module + terminals ---------------------------------------------------
     let terms: Vec<String> = (0..p)
         .map(port)
         .chain(std::iter::once("gnd".to_string()))
@@ -228,7 +219,6 @@ fn render(
     let _ = writeln!(s, "    inout {};", terms.join(", "));
     let _ = writeln!(s, "    electrical {};", terms.join(", "));
 
-    // internal state nodes
     let mut states: Vec<String> = Vec::new();
     for kk in 0..nr {
         for comp in 0..p {
@@ -241,9 +231,9 @@ fn render(
             states.push(format!("xd_{kk}_{comp}"));
         }
     }
+    let nodes_per_line = 8;
     if !states.is_empty() {
-        // wrap long node lists for readability, deterministically (8 per line)
-        for chunk in states.chunks(8) {
+        for chunk in states.chunks(nodes_per_line) {
             let _ = writeln!(s, "    electrical {};", chunk.join(", "));
         }
     }
@@ -252,8 +242,6 @@ fn render(
     let _ = writeln!(s, "    analog begin");
     let _ = writeln!(s, "        Kf = {};", f(k));
 
-    // -- state equations ------------------------------------------------------
-    // Real pole kk, component comp: ddt(X) - pr*X - K*V(p_comp) = 0.
     for kk in 0..nr {
         let pr = model.real_poles[kk];
         for comp in 0..p {
@@ -268,14 +256,12 @@ fn render(
             );
         }
     }
-    // Complex pair kk (a=Re, b=Im), component comp: two coupled 1st-order equations.
     for kk in 0..nc {
         let a = model.cpx_poles[kk].re;
         let b = model.cpx_poles[kk].im;
         for comp in 0..p {
             let n1 = format!("xc_{kk}_{comp}");
             let n2 = format!("xd_{kk}_{comp}");
-            // ddt(X1) - a*X1 - b*X2 - K*v = 0
             let _ = writeln!(
                 s,
                 "        I({n1} , gnd) <+ ddt({}) + ({})*{} + ({})*{} + (-Kf)*{};",
@@ -286,7 +272,6 @@ fn render(
                 v(&n2),
                 v(&port(comp)),
             );
-            // ddt(X2) + b*X1 - a*X2 = 0
             let _ = writeln!(
                 s,
                 "        I({n2} , gnd) <+ ddt({}) + ({})*{} + ({})*{};",
@@ -300,12 +285,9 @@ fn render(
     }
     let _ = writeln!(s);
 
-    // -- port currents --------------------------------------------------------
-    // I(p_i,gnd) <+ Sigma_states C*V(state) + Sigma_j D_ij V(p_j) + Sigma_j E_ij ddt(V(p_j)).
     for i in 0..p {
         let _ = writeln!(s, "        I({} , gnd) <+", port(i));
         let mut terms: Vec<String> = Vec::new();
-        // real-pole state outputs: coeff = res_real / K  (= normalised residue)
         for kk in 0..nr {
             for comp in 0..p {
                 let coeff = model.res_real[i * p + comp][kk] / k;
@@ -318,7 +300,6 @@ fn render(
                 }
             }
         }
-        // complex-pole state outputs: coeff1 = 2*Re(rc)/K, coeff2 = 2*Im(rc)/K
         for kk in 0..nc {
             for comp in 0..p {
                 let rc = model.res_cpx[i * p + comp][kk] / k;
@@ -334,7 +315,6 @@ fn render(
                 ));
             }
         }
-        // direct feedthrough D and proportional E
         for j in 0..p {
             let d = model.d[i * p + j];
             if d != 0.0 {

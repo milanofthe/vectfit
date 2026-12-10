@@ -13,11 +13,7 @@ pub struct VfModel {
     pub(super) res: Vec<Vec<C>>,
     pub(super) cst: Vec<C>,
     pub(super) dif: Vec<C>,
-    /// Per-entry sqrt(s) (skin-effect branch) coefficient; all-zero unless the fit
-    /// ran with the sqrt term enabled ([`crate::Options::sqrt`]).
     pub(super) sqt: Vec<C>,
-    /// Per-entry delay on the normalised axis; all-zero unless the fit took delays
-    /// ([`crate::Options::delays`]).
     pub(super) delay: Vec<f64>,
     pub(super) d: usize,
 }
