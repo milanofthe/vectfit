@@ -12,8 +12,9 @@
 //! Per relocation step: identify the weighting sigma with a RELAXED constant `d_relax` (so the pole
 //! relocation is not biased by the sigma(inf)=1 normalisation), get the new poles as the zeros of sigma
 //! (eigenvalues of `A - b*r^T/d_relax`), reflect unstable poles, then fit the residues. Real and
-//! complex-conjugate poles are tracked separately. The sigma LS is the small full system (our
-//! port/anchor counts are modest, so the block-QR "fast" trick of the reference buys little).
+//! complex-conjugate poles are tracked separately. The sigma least squares eliminates the residues
+//! of every entry by the QR of its rows (the fast relaxed form of Deschrijver), so the system that
+//! is solved has the sigma residues and `d_relax` as its only unknowns.
 
 use num_complex::Complex;
 
