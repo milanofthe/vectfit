@@ -242,8 +242,7 @@ fn render(
     let _ = writeln!(s, "    analog begin");
     let _ = writeln!(s, "        Kf = {};", f(k));
 
-    for kk in 0..nr {
-        let pr = model.real_poles[kk];
+    for (kk, &pr) in model.real_poles.iter().enumerate() {
         for comp in 0..p {
             let node = format!("xr_{kk}_{comp}");
             let _ = writeln!(
@@ -256,9 +255,8 @@ fn render(
             );
         }
     }
-    for kk in 0..nc {
-        let a = model.cpx_poles[kk].re;
-        let b = model.cpx_poles[kk].im;
+    for (kk, pole) in model.cpx_poles.iter().enumerate() {
+        let (a, b) = (pole.re, pole.im);
         for comp in 0..p {
             let n1 = format!("xc_{kk}_{comp}");
             let n2 = format!("xd_{kk}_{comp}");
@@ -288,9 +286,13 @@ fn render(
     for i in 0..p {
         let _ = writeln!(s, "        I({} , gnd) <+", port(i));
         let mut terms: Vec<String> = Vec::new();
+        let (res_real, res_cpx) = (
+            &model.res_real[i * p..(i + 1) * p],
+            &model.res_cpx[i * p..(i + 1) * p],
+        );
         for kk in 0..nr {
-            for comp in 0..p {
-                let coeff = model.res_real[i * p + comp][kk] / k;
+            for (comp, row) in res_real.iter().enumerate() {
+                let coeff = row[kk] / k;
                 if coeff != 0.0 {
                     terms.push(format!(
                         "            ({})*{}",
@@ -301,8 +303,8 @@ fn render(
             }
         }
         for kk in 0..nc {
-            for comp in 0..p {
-                let rc = model.res_cpx[i * p + comp][kk] / k;
+            for (comp, row) in res_cpx.iter().enumerate() {
+                let rc = row[kk] / k;
                 terms.push(format!(
                     "            ({})*{}",
                     f(2.0 * rc.re),

@@ -31,7 +31,7 @@ reason = "Where the fit meets its relative tolerance 1e-9 on the rms error and t
 
 [[reported]]
 check = "test-bound"
-match = '^src/engine\.rs: .*(\(with_sqrt\.sqt\[e\]\.re - want\)\.abs\(\) < 1e-6,|m\.sqt\[e\]\.norm\(\) < 1e-6,)'
+match = '^src/engine\.rs: .*(\(sqt\.re - want\)\.abs\(\) < 1e-6,|assert!\(sqt\.norm\(\) < 1e-6, "entry \{e\}: spurious sqt)'
 reason = "The error of a recovered sqrt(s) coefficient depends on the conditioning of its column against the rational basis, which no analysis states, so the bound 1e-6 is not derived."
 
 [[reported]]

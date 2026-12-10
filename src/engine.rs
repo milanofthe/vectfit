@@ -307,9 +307,9 @@ impl<'a> Vf<'a> {
             a[i * dim + i] = self.pr[i];
             b[i] = 1.0;
         }
-        for i in 0..nc {
+        for (i, pole) in self.pc.iter().enumerate() {
             let j = nr + 2 * i;
-            let (re, im) = (self.pc[i].re, self.pc[i].im);
+            let (re, im) = (pole.re, pole.im);
             a[j * dim + j] = re;
             a[(j + 1) * dim + j + 1] = re;
             a[j * dim + j + 1] = im;
@@ -1155,12 +1155,12 @@ mod sqrt_tests {
             e_sqrt < e_rat / 100.0,
             "sqrt basis must beat the rational floor by >100x: rational {e_rat:.2e}, sqrt {e_sqrt:.2e}"
         );
-        for e in 0..2 {
+        for (e, sqt) in with_sqrt.sqt.iter().enumerate() {
             let want = 0.05 * (1.0 + e as f64);
             assert!(
-                (with_sqrt.sqt[e].re - want).abs() < 1e-6,
+                (sqt.re - want).abs() < 1e-6,
                 "entry {e}: sqt {} vs {want}",
-                with_sqrt.sqt[e].re
+                sqt.re
             );
         }
     }
@@ -1169,12 +1169,8 @@ mod sqrt_tests {
     fn sqrt_term_is_inert_on_rational_data() {
         let (s, data) = synth_skin(160, 2, 0.0);
         let m = fit_auto_with(&s, &data, 1e-9, 20, true);
-        for e in 0..2 {
-            assert!(
-                m.sqt[e].norm() < 1e-6,
-                "entry {e}: spurious sqt {}",
-                m.sqt[e].norm()
-            );
+        for (e, sqt) in m.sqt.iter().enumerate() {
+            assert!(sqt.norm() < 1e-6, "entry {e}: spurious sqt {}", sqt.norm());
         }
     }
 }
