@@ -10,7 +10,7 @@
 //! (the many-port compression: the least-squares residual of any pole set is the same).
 
 use rslab::dense::{eigenvalues, least_squares, qr_triangle, svd};
-use rspool::{Here, Work};
+use rspool::Work;
 
 use super::constants::{
     BAND_TOP_FLOOR, COMPRESS_DROP, QR_NS_PER_FLOP, REAL_EIGENVALUE_SHARE, RELAX_FLOOR,
@@ -240,7 +240,7 @@ impl<'a> Vf<'a> {
         let (xf, xs, data) = (&self.xf, &self.xs, self.data);
         let wt = &self.wt;
         let qrs = Work::ns((nf * 4 * n * ncol * ncol) as f64 * QR_NS_PER_FLOP);
-        let r22: Vec<Vec<f64>> = rspool::map::<Here, _>(nf, qrs, |e| {
+        let r22: Vec<Vec<f64>> = rspool::map(nf, qrs, |e| {
             let ae = real_rows(n, ncol, |k, row| {
                 let (d, w) = (data[k][e], wt[k][e]);
                 for (v, &x) in row.iter_mut().zip(&xf[k * nrf..(k + 1) * nrf]) {
@@ -382,7 +382,7 @@ impl<'a> Vf<'a> {
                 .collect()
         } else {
             let solves = Work::ns((self.nf * 4 * n * nrf * nrf) as f64 * QR_NS_PER_FLOP);
-            rspool::map::<Here, _>(self.nf, solves, |e| solve(e, 1))
+            rspool::map(self.nf, solves, |e| solve(e, 1))
         };
         self.rr = Vec::with_capacity(self.nf);
         self.rc = Vec::with_capacity(self.nf);
