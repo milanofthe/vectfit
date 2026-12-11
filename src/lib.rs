@@ -76,6 +76,32 @@ mod tests {
     }
 
     #[test]
+    fn a_fit_writes_no_line_at_info_and_its_start_and_end_at_debug() {
+        let tally = rsprobe::Tally::default();
+        let ctx = rsprobe::Context::builder()
+            .threshold(rsprobe::Level::TRACE)
+            .sink(tally.clone())
+            .build();
+        let p = [C::new(-0.05, 0.7), C::new(-0.2, 2.3)];
+        let s: Vec<C> = (0..40)
+            .map(|i| C::new(0.0, 0.05 + 3.0 * i as f64 / 39.0))
+            .collect();
+        let data: Vec<Vec<C>> = (s.iter())
+            .map(|&z| vec![p.iter().map(|&q| C::new(0.3, 0.1) / (z - q)).sum()])
+            .collect();
+        {
+            let _on = ctx.enter();
+            fit_auto(&s, &data, 1e-6, 12);
+        }
+        let (info, debug) = (
+            tally.at(rsprobe::Level::INFO),
+            tally.at(rsprobe::Level::DEBUG),
+        );
+        assert_eq!(info, 0, "{:?}", tally.sites(rsprobe::Level::INFO));
+        assert!(debug <= 2, "{:?}", tally.sites(rsprobe::Level::DEBUG));
+    }
+
+    #[test]
     fn fit_auto_recovers_setvalued_and_is_parsimonious() {
         let p = [C::new(-0.05, 0.7), C::new(-0.05, -0.7)];
         let r0 = [C::new(0.4, 0.1), C::new(0.4, -0.1)];
