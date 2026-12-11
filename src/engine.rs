@@ -867,11 +867,11 @@ pub fn fit_auto_opts(
                     vf.pr = pr_bak;
                     vf.pc = pc_bak;
                     vf.compute_residues();
-                    rsprobe::debug!(
+                    rsprobe::trace!(
                     "skim rejected ({n_before} -> {n_after} poles would cost err {pre_err:.2e} -> {post_err:.2e})"
                 );
                 } else {
-                    rsprobe::debug!(
+                    rsprobe::trace!(
                         "skim: {} -> {} poles (err {pre_err:.2e} -> {post_err:.2e})",
                         n_before,
                         vf.pr.len() + vf.pc.len()
@@ -880,7 +880,7 @@ pub fn fit_auto_opts(
             }
             let e = score(&vf);
             if e < best_err {
-                rsprobe::debug!(
+                rsprobe::trace!(
                     "+pair@w={w:.3}: cpx={} real={} err={e:.2e} (improved)",
                     vf.pc.len(),
                     vf.pr.len()
@@ -892,7 +892,7 @@ pub fn fit_auto_opts(
                 tried.clear();
             } else {
                 misses += 1;
-                rsprobe::debug!(
+                rsprobe::trace!(
                 "+pair@w={w:.3}: cpx={} real={} err={e:.2e} (miss {misses}/{}, best {best_err:.2e})",
                 vf.pc.len(),
                 vf.pr.len(),
@@ -906,7 +906,7 @@ pub fn fit_auto_opts(
         }
         let wide = start_at(spread_cpx(n2, wmax), best_poles.0.clone());
         let e = score(&wide);
-        rsprobe::debug!(
+        rsprobe::trace!(
             "doubled: cpx={} real={} err={e:.2e} (best {best_err:.2e})",
             wide.pc.len(),
             wide.pr.len()
