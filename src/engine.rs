@@ -9,8 +9,7 @@
 //! equations a sample identifies its poles on the real combinations of its entries that span it
 //! (the many-port compression: the least-squares residual of any pole set is the same).
 
-use rslab::dense::{least_squares, qr_triangle, svd, Schur};
-use rslab::RslabError;
+use rslab::dense::{eigenvalues, least_squares, qr_triangle, svd};
 use rspool::{Here, Work};
 
 use super::constants::{
@@ -564,11 +563,6 @@ fn real_rows(n: usize, width: usize, mut row: impl FnMut(usize, &mut [C])) -> Ve
         }
     }
     out
-}
-
-pub(crate) fn eigenvalues(a: &[f64], d: usize) -> Result<Vec<C>, RslabError> {
-    let a: Vec<C> = a.iter().map(|&v| C::new(v, 0.0)).collect();
-    Ok(Schur::new(&a, d)?.eigenvalues())
 }
 
 fn band_top(s: &[C]) -> f64 {

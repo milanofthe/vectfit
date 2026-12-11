@@ -32,9 +32,9 @@ use super::constants::{
     FIT_ERROR_GROWTH, FIT_ERROR_SLACK, INVERSE_ITERATION_SHIFT, MARGIN_GAIN, PASSIVITY_TOL,
     RIDGE_SHARE, SCALE_FLOOR, TINY,
 };
-use super::engine::eigenvalues;
 use super::ratmodel::RationalModel;
 use super::C;
+use rslab::dense::eigenvalues;
 
 /// A passivity assessment: the margin, where it occurs, and the violation bands.
 #[derive(Clone, Debug)]
