@@ -42,8 +42,9 @@ pub const BAND_TOP_FLOOR: f64 = 1e-12;
 /// An eigenvalue of the pole relocation whose imaginary part is at most this share of the highest
 /// sample frequency is taken as a real pole.
 /// Used by: `engine::Vf::compute_poles`.
-/// The share separates the imaginary part that the Schur form leaves on a real eigenvalue from the
-/// imaginary part of a pair in the band. The value is not measured.
+/// The real Schur form gives a real eigenvalue no imaginary part, and the share takes a complex pair
+/// whose imaginary part is negligible against the band as two real poles. The value is not
+/// measured.
 pub const REAL_EIGENVALUE_SHARE: f64 = 1e-9;
 
 /// Singular values of the stacked real and imaginary parts of a response (samples x entries)
