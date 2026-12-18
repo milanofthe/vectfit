@@ -801,9 +801,7 @@ pub fn fit_auto_opts(
         full.compute_residues();
         full.err_max()
     };
-    // A score on compressed data requires a residue fit over all responses.
-    // Return the score of the accepted poles along with the updated fit.
-    let refine = |vf: &mut Vf| {
+    let refine_and_score = |vf: &mut Vf| {
         vf.compute_residues();
         vf.relocate(tol, opts.relocations);
         let before = score(vf);
@@ -834,7 +832,7 @@ pub fn fit_auto_opts(
         vf.relax_floor = opts.relax_floor;
         vf.fit_diff = opts.proportional;
         vf.fit_sqrt = opts.sqrt;
-        let err = refine(&mut vf);
+        let err = refine_and_score(&mut vf);
         (vf, err)
     };
     let (mut vf, mut best_err) = start_at(pc0, pr0);
@@ -863,7 +861,7 @@ pub fn fit_auto_opts(
             tried.push(k);
             let w = s[k].im.abs().max(wlo);
             vf.pc.push(C::new(-w * START_DAMPING, w));
-            let e = refine(&mut vf);
+            let e = refine_and_score(&mut vf);
             if e < best_err {
                 rsprobe::trace!(
                     "+pair@w={w:.3}: cpx={} real={} err={e:.2e} (improved)",
