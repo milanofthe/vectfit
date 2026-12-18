@@ -801,30 +801,43 @@ pub fn fit_auto_opts(
         full.compute_residues();
         full.err_max()
     };
-    let start_at = |pc: Vec<C>, pr: Vec<f64>| -> Vf {
+    let refine_and_score = |vf: &mut Vf| {
+        vf.compute_residues();
+        vf.relocate(tol, opts.relocations);
+        let before = score(vf);
+        let (pr, pc) = (vf.pr.clone(), vf.pc.clone());
+        if !vf.skim_spurious(opts.skim) {
+            return before;
+        }
+        vf.compute_residues();
+        let after = score(vf);
+        rsprobe::trace!(
+            "skim: {} -> {} poles (err {before:.2e} -> {after:.2e})",
+            pr.len() + pc.len(),
+            vf.pr.len() + vf.pc.len()
+        );
+        if after > before * opts.skim_slack {
+            rsprobe::trace!("skim rejected");
+            vf.pr = pr;
+            vf.pc = pc;
+            vf.compute_residues();
+            before
+        } else {
+            after
+        }
+    };
+    let start_at = |pc: Vec<C>, pr: Vec<f64>| {
         let mut vf = Vf::new(s, ident, pc, pr, opts.relative);
         vf.norm_entries = nf;
         vf.relax_floor = opts.relax_floor;
         vf.fit_diff = opts.proportional;
         vf.fit_sqrt = opts.sqrt;
-        vf.compute_residues();
-        vf.relocate(tol, opts.relocations);
-        let pre = score(&vf);
-        let (pr0, pc0) = (vf.pr.clone(), vf.pc.clone());
-        if vf.skim_spurious(opts.skim) {
-            vf.compute_residues();
-            if score(&vf) > pre * opts.skim_slack {
-                vf.pr = pr0;
-                vf.pc = pc0;
-                vf.compute_residues();
-            }
-        }
-        vf
+        let err = refine_and_score(&mut vf);
+        (vf, err)
     };
-    let mut vf = start_at(pc0, pr0);
+    let (mut vf, mut best_err) = start_at(pc0, pr0);
     let mut best = vf.model();
     let mut best_poles = (vf.pr.clone(), vf.pc.clone());
-    let mut best_err = score(&vf);
     rsprobe::debug!(
         "start: {ns} samples x {nf} entries ({nq} identified), cpx={} real={} err={:.2e} (tol={tol:.0e}, max_cpx={max_cpx})",
         vf.pc.len(),
@@ -848,31 +861,7 @@ pub fn fit_auto_opts(
             tried.push(k);
             let w = s[k].im.abs().max(wlo);
             vf.pc.push(C::new(-w * START_DAMPING, w));
-            vf.compute_residues();
-            vf.relocate(tol, opts.relocations);
-            let n_before = vf.pr.len() + vf.pc.len();
-            let pre_err = score(&vf);
-            let (pr_bak, pc_bak) = (vf.pr.clone(), vf.pc.clone());
-            if vf.skim_spurious(opts.skim) {
-                vf.compute_residues();
-                let post_err = score(&vf);
-                let n_after = vf.pr.len() + vf.pc.len();
-                if post_err > pre_err * opts.skim_slack {
-                    vf.pr = pr_bak;
-                    vf.pc = pc_bak;
-                    vf.compute_residues();
-                    rsprobe::trace!(
-                    "skim rejected ({n_before} -> {n_after} poles would cost err {pre_err:.2e} -> {post_err:.2e})"
-                );
-                } else {
-                    rsprobe::trace!(
-                        "skim: {} -> {} poles (err {pre_err:.2e} -> {post_err:.2e})",
-                        n_before,
-                        vf.pr.len() + vf.pc.len()
-                    );
-                }
-            }
-            let e = score(&vf);
+            let e = refine_and_score(&mut vf);
             if e < best_err {
                 rsprobe::trace!(
                     "+pair@w={w:.3}: cpx={} real={} err={e:.2e} (improved)",
@@ -898,8 +887,7 @@ pub fn fit_auto_opts(
         if best_err < tol || n2 > max_cpx || best_poles.0.len() + 2 * n2 > room {
             break;
         }
-        let wide = start_at(spread_cpx(n2, wmax), best_poles.0.clone());
-        let e = score(&wide);
+        let (wide, e) = start_at(spread_cpx(n2, wmax), best_poles.0.clone());
         rsprobe::trace!(
             "doubled: cpx={} real={} err={e:.2e} (best {best_err:.2e})",
             wide.pc.len(),
