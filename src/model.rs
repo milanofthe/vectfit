@@ -72,6 +72,23 @@ impl VfModel {
     }
 
     pub fn eval(&self, s: C) -> Vec<C> {
-        (0..self.d).map(|e| self.eval_entry(e, s)).collect()
+        let inv: Vec<C> = self
+            .poles
+            .iter()
+            .map(|&p| C::new(1.0, 0.0) / (s - p))
+            .collect();
+        let sqrt_s = s.sqrt();
+        (0..self.d)
+            .map(|e| {
+                let mut v = self.cst[e] + s * self.dif[e] + sqrt_s * self.sqt[e];
+                for (&r, &d) in self.res[e].iter().zip(&inv) {
+                    v += r * d;
+                }
+                if self.delay[e] != 0.0 {
+                    v *= (-s * self.delay[e]).exp();
+                }
+                v
+            })
+            .collect()
     }
 }

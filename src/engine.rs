@@ -418,14 +418,14 @@ impl<'a> Vf<'a> {
         }
     }
 
-    fn relocate(&mut self, tol: f64, max_steps: usize) {
+    fn relocate(&mut self, tol: f64, max_steps: usize, err_of: impl Fn(&Vf<'a>) -> f64) {
         for _ in 0..max_steps {
             rsprobe::add!(DEBUG, "relocations", 1);
             self.compute_sigma();
             self.compute_poles();
             self.enforce_stability();
             self.compute_residues();
-            if self.err_max() < tol {
+            if err_of(self) < tol {
                 break;
             }
         }
@@ -584,7 +584,7 @@ fn spread_real(n: usize, wmax: f64) -> Vec<f64> {
 }
 
 // https://github.com/milanofthe/vectfit/issues/6
-fn compress(data: &[Vec<C>]) -> Vec<Vec<C>> {
+fn compress(data: &[Vec<C>]) -> Option<(Vec<Vec<C>>, Vec<f64>)> {
     let _s = rsprobe::scope!(DEBUG, "compress");
     let (ns, nf) = (data.len(), data[0].len());
     let a: Vec<f64> = (0..2 * ns)
@@ -597,9 +597,7 @@ fn compress(data: &[Vec<C>]) -> Vec<Vec<C>> {
             }
         })
         .collect();
-    let Ok(svd) = svd(&a, 2 * ns, nf) else {
-        return data.to_vec();
-    };
+    let svd = svd(&a, 2 * ns, nf).ok()?;
     let sv = svd.s;
     let top = sv.first().copied().unwrap_or(0.0);
     let q = sv
@@ -609,13 +607,45 @@ fn compress(data: &[Vec<C>]) -> Vec<Vec<C>> {
         .max(1);
     let r = sv.len();
     let u = |i: usize, j: usize| svd.u[i * r + j];
-    (0..ns)
+    let ident: Vec<Vec<C>> = (0..ns)
         .map(|k| {
             (0..q)
                 .map(|j| C::new(u(k, j) * sv[j], u(ns + k, j) * sv[j]))
                 .collect()
         })
-        .collect()
+        .collect();
+    let mut vt = vec![0.0; q * nf];
+    for j in 0..q {
+        for e in 0..nf {
+            vt[j * nf + e] = svd.v[e * r + j];
+        }
+    }
+    Some((ident, vt))
+}
+
+fn projected_max_error(vf: &Vf, vt: &[f64], nf: usize) -> f64 {
+    let m = vf.model();
+    let q = vf.nf;
+    let mut err_re = vec![0.0; nf];
+    let mut err_im = vec![0.0; nf];
+    let mut worst = 0.0_f64;
+    for (k, &z) in vf.s.iter().enumerate() {
+        let got = m.eval(z);
+        err_re.fill(0.0);
+        err_im.fill(0.0);
+        for (j, (&g, &d)) in got.iter().zip(&vf.data[k]).enumerate().take(q) {
+            let diff = g - d;
+            let row = &vt[j * nf..(j + 1) * nf];
+            for e in 0..nf {
+                err_re[e] += diff.re * row[e];
+                err_im[e] += diff.im * row[e];
+            }
+        }
+        for e in 0..nf {
+            worst = worst.max(err_re[e].hypot(err_im[e]));
+        }
+    }
+    worst
 }
 
 fn without_delays(s: &[C], data: &[Vec<C>], opts: &Options) -> (Vec<f64>, Option<Vec<Vec<C>>>) {
@@ -697,7 +727,7 @@ pub fn fit(
         true,
     );
     vf.compute_residues();
-    vf.relocate(tol, max_steps);
+    vf.relocate(tol, max_steps, Vf::err_max);
     vf.model()
 }
 
@@ -755,8 +785,10 @@ pub fn fit_auto_opts(
     let nf = data[0].len();
     let (delays, shifted) = without_delays(s, data, opts);
     let data = shifted.as_deref().unwrap_or(data);
-    let compressed: Option<Vec<Vec<C>>> = (!opts.relative && nf > 2 * ns).then(|| compress(data));
-    let ident: &[Vec<C>] = compressed.as_deref().unwrap_or(data);
+    let compressed: Option<(Vec<Vec<C>>, Vec<f64>)> = (!opts.relative && nf > 2 * ns)
+        .then(|| compress(data))
+        .flatten();
+    let ident: &[Vec<C>] = compressed.as_ref().map_or(data, |(id, _)| id.as_slice());
     let nq = ident[0].len();
     let wmax = band_top(s).max(BAND_TOP_FLOOR);
     // https://github.com/milanofthe/vectfit/issues/6
@@ -792,18 +824,14 @@ pub fn fit_auto_opts(
         if !opts.max_error {
             return vf.err_rms();
         }
-        if compressed.is_none() {
-            return vf.err_max();
+        match &compressed {
+            None => vf.err_max(),
+            Some((_, vt)) => projected_max_error(vf, vt, nf),
         }
-        let mut full = Vf::new(s, data, vf.pc.clone(), vf.pr.clone(), opts.relative);
-        full.fit_diff = opts.proportional;
-        full.fit_sqrt = opts.sqrt;
-        full.compute_residues();
-        full.err_max()
     };
     let refine_and_score = |vf: &mut Vf| {
         vf.compute_residues();
-        vf.relocate(tol, opts.relocations);
+        vf.relocate(tol, opts.relocations, score);
         let before = score(vf);
         let (pr, pc) = (vf.pr.clone(), vf.pc.clone());
         if !vf.skim_spurious(opts.skim) {
@@ -1020,6 +1048,26 @@ mod par_tests {
             })
             .fold(0.0, f64::max);
         assert!(err < 1e-6, "compressed fit error {err:e}");
+        let max_opts = Options {
+            max_error: true,
+            ..opts.clone()
+        };
+        let m_max = fit_auto_opts(&s, &data, TEST_MAX_ERROR_TOL, 20, &max_opts);
+        let err_max = s
+            .iter()
+            .zip(&data)
+            .flat_map(|(&z, row)| {
+                let got = m_max.eval(z);
+                row.iter()
+                    .zip(got)
+                    .map(|(a, b)| (a - b).norm())
+                    .collect::<Vec<_>>()
+            })
+            .fold(0.0, f64::max);
+        assert!(
+            err_max < TEST_MAX_ERROR_TOL,
+            "compressed max_error fit missed tol: {err_max:e}"
+        );
         let again = fit_auto_opts(
             &s,
             &data,
